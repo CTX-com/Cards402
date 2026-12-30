@@ -566,6 +566,11 @@ export interface PurchaseCardOwsOpts {
   waitForCardOpts?: { timeoutMs?: number; intervalMs?: number };
 }
 
+// By status, not RateLimitError: a proxy's 429 carries no code we know.
+function isRateLimited(err: unknown): err is Cards402Error {
+  return err instanceof Cards402Error && err.status === 429;
+}
+
 /**
  * Full purchase flow using an OWS wallet: create order → pay the receiver
  * contract on Stellar → wait for card. Any failure after the order exists
@@ -601,7 +606,11 @@ export async function purchaseCardOWS(
     }
     // Check where the order is — if the payment already landed (or is
     // landing), we can skip straight to waitForCard.
-    const status = await client.getOrder(orderId);
+    const status = await client.getOrder(orderId).catch((err: unknown) => {
+      if (!isRateLimited(err)) throw err;
+      // Hand back the caller's payment context so the next resume can still use it.
+      throw new ResumableError(orderId, err.message, priorPhase ?? 'paid', priorTxHash, err);
+    });
     if (status.phase === 'ready' && status.card) {
       return { ...status.card, order_id: orderId };
     }
@@ -760,10 +769,12 @@ export async function purchaseCardOWS(
     // surfaces the real reason instead of a misleading resume hint.
     if (err instanceof OrderFailedError) throw err;
     // Auth / budget / validation errors from the client are also terminal.
-    if (err instanceof Cards402Error && err.code !== 'wait_timeout') throw err;
-    // Everything else (network blip, SSE disconnect, wait_timeout) — wrap
-    // as resumable. The order is paid at this point; resuming will just
-    // re-attach to the stream.
+    if (err instanceof Cards402Error && err.code !== 'wait_timeout' && !isRateLimited(err)) {
+      throw err;
+    }
+    // Everything else (network blip, SSE disconnect, wait_timeout, 429) —
+    // wrap as resumable. The order is paid at this point; resuming will
+    // just re-attach to the stream.
     throw new ResumableError(
       orderId,
       err instanceof Error ? err.message : String(err),
