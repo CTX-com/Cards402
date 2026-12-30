@@ -235,7 +235,7 @@ vcc bounds in-flight fulfillment jobs at `VCC_MAX_CONCURRENT_JOBS` (default 3) s
 - **Admin sessions** — email OTP → Bearer token, 7-day TTL. All state-changing admin calls are gated by `requireAuth + requireOwner`. The web dashboard cookie is HttpOnly and signed with an HMAC session token (not the raw Bearer).
 - **Webhook secrets** — per-api-key HMAC-SHA256, canonical signed string is `"<timestamp>.<body>"`. Retry queue in `webhook_queue` with 3 attempts at 30s/5m/30m; consumers must be idempotent.
 - **SSRF protection** — webhook and vcc callback URLs are validated via DNS lookup + private-IP blocklist at both creation and fire time. `lib/ssrf.js`.
-- **Rate limits** — 60 orders/hr/key on `/v1/orders`; 600 polls/min/key on `/v1/orders/:id`; 100 admin req/15min by IP.
+- **Rate limits** — 60 orders/hr/key on `/v1/orders`; 600 polls/min/key on `/v1/orders/:id`; 1000 admin req/15min by IP; 60 requests with a missing or wrong API key/15min by IP on `/v1`.
 - **Spend limits** — enforced per api key against settled spend + in-flight orders before accepting a new request. Auto-freeze after 3 consecutive fulfillment failures.
 - **Refund queue** — `jobs.js reconcileOrderingFulfillment` hard-fails and queues refunds for orders that exhaust `MAX_FULFILLMENT_ATTEMPTS = 3` retries or exceed `STUCK_FAIL_AFTER_MS = 10min`.
 
