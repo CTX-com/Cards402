@@ -918,10 +918,11 @@ router.post(
             `UPDATE orders
              SET status = 'pending_payment',
                  vcc_payment_json = ?,
+                 expected_xlm_amount = ?,
                  updated_at = ?
              WHERE id = ? AND status = 'awaiting_approval'`,
           )
-          .run(JSON.stringify(contractPayment), now, approval.order_id);
+          .run(JSON.stringify(contractPayment), xlmAmount, now, approval.order_id);
         if (orderChanged.changes === 0) {
           // Throw inside the transaction to trigger a rollback — the
           // approval_requests UPDATE is rolled back too.
