@@ -1,5 +1,4 @@
 import type { Metadata } from 'next';
-import Link from 'next/link';
 import { PageHero, PageSection } from '@/app/components/MarketingPage';
 import { ogForPage, twitterForPage } from '@/app/lib/seo';
 
@@ -173,10 +172,10 @@ export default function SecurityPage() {
       </PageSection>
 
       {/* Responsible disclosure */}
-      <PageSection eyebrow="Disclosure" title="Found something? Tell us. We'll pay.">
+      <PageSection eyebrow="Disclosure" title="Found something? Tell us.">
         <div style={{ maxWidth: 720 }}>
           <p className="type-body" style={{ fontSize: '0.98rem', marginBottom: '1.5rem' }}>
-            Cards402 operates a responsible-disclosure programme. If you find a vulnerability, email{' '}
+            If you find a vulnerability, email{' '}
             <a
               href="mailto:security@cards402.com"
               style={{
@@ -187,67 +186,12 @@ export default function SecurityPage() {
             >
               security@cards402.com
             </a>{' '}
-            with reproduction steps. We acknowledge within 24 hours, triage within 72, and publish a
-            postmortem to{' '}
-            <Link
-              href="/changelog"
-              style={{
-                color: 'var(--fg)',
-                borderBottom: '1px solid var(--green-border)',
-                textDecoration: 'none',
-              }}
-            >
-              /changelog
-            </Link>{' '}
-            once the fix is live.
+            with reproduction steps. We don&rsquo;t offer paid bounties.
           </p>
-
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-              gap: '1rem',
-              marginBottom: '2rem',
-            }}
-          >
-            {[
-              { label: 'Critical', value: 'Up to $5,000' },
-              { label: 'High', value: '$1,000' },
-              { label: 'Medium', value: '$250' },
-              { label: 'Low', value: 'Hall of fame' },
-            ].map((t) => (
-              <div
-                key={t.label}
-                style={{
-                  padding: '1.1rem',
-                  border: '1px solid var(--border)',
-                  borderRadius: 10,
-                  background: 'var(--surface)',
-                }}
-              >
-                <div
-                  className="type-eyebrow"
-                  style={{ fontSize: '0.58rem', marginBottom: '0.4rem' }}
-                >
-                  {t.label}
-                </div>
-                <div
-                  style={{
-                    fontFamily: 'var(--font-display)',
-                    fontSize: '1.15rem',
-                    color: 'var(--fg)',
-                    fontWeight: 500,
-                  }}
-                >
-                  {t.value}
-                </div>
-              </div>
-            ))}
-          </div>
 
           <p className="type-body" style={{ fontSize: '0.86rem', color: 'var(--fg-dim)' }}>
             Out of scope: social engineering, volumetric DoS, physical attacks, anything requiring
-            root access to our treasury wallet. Public disclosure is embargoed until a fix ships.
+            root access to our treasury wallet. Please keep details private until a fix ships.
           </p>
         </div>
       </PageSection>
