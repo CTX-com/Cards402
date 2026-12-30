@@ -98,6 +98,12 @@ function saveEventCursor(cursor) {
   );
 }
 
+/** The ledger a pagination token points at: its first part is `ledger << 32 | position`. */
+function cursorLedger(cursor) {
+  const id = /^(\d+)-\d+$/.exec(cursor)?.[1];
+  return id ? Number(BigInt(id) >> 32n) || null : null;
+}
+
 function clearEventCursor() {
   db.prepare(`DELETE FROM system_state WHERE key = 'stellar_cursor'`).run();
 }
@@ -181,12 +187,10 @@ async function poll(onPayment, log) {
     // that ledger when the batch was server-capped.
     if (typeof result.cursor === 'string' && result.cursor.length > 0) {
       saveEventCursor(result.cursor);
-      if (events.length > 0) {
-        // Keep stellar_start_ledger in sync for ops visibility — it is
-        // the value surfaced by /status as "last processed ledger" and
-        // is also the fallback if the cursor ever gets cleared.
-        saveStartLedger(events[events.length - 1].ledger + 1);
-      }
+      // /status calls the watcher stalled once this stops moving, so it follows the cursor, not
+      // events: a quiet contract still advances, and an RPC stuck on one ledger does not.
+      const ledger = cursorLedger(result.cursor) ?? events.at(-1)?.ledger;
+      if (ledger && ledger !== loadStartLedger()) saveStartLedger(ledger);
     } else if (result.latestLedger && events.length === 0) {
       // Defensive fallback for an RPC that somehow returns no cursor:
       // advance the legacy anchor so we don't re-scan the same range
