@@ -701,9 +701,11 @@ export async function completePurchase(
       return { ...status.card, order_id: orderId };
     }
     if (status.phase === 'expired') {
-      // Nothing is signed for an order that has stopped awaiting payment.
+      // Without a known expiry, assume that the tx was signed before the order expired.
       const lastLanding = Date.parse(status.updated_at) / 1000 + MAX_TX_LIFETIME_S;
-      if (txExpiresAt && lastLanding < txExpiresAt) txExpiresAt = lastLanding;
+      if (!resume.txExpiresAt && txExpiresAt && lastLanding < txExpiresAt) {
+        txExpiresAt = lastLanding;
+      }
       throw await expired();
     }
     if (status.phase === 'failed' || status.phase === 'refunded' || status.phase === 'rejected') {

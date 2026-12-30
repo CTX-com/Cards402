@@ -472,6 +472,15 @@ describe.each(flows)('%s', (_name, purchase) => {
       expect(err.message.includes('Do not pay again')).toBe(mayBePaid);
     });
 
+    it('does not shorten a known expiry when the order expired long ago', async () => {
+      const resume = { ...known, txExpiresAt: NEW_EXPIRES };
+      const order = json(200, { phase: 'expired', updated_at: ago(3 * 3600) });
+      stubApi({ order, horizon: text(404, '') });
+      const err = await failure(purchase({ resume }));
+      expect(err).toBeInstanceOf(OrderFailedError);
+      expect(err).toMatchObject({ mayBePaid: true, txHash: 'tx-1' });
+    });
+
     it('does not take the age of an order as proof while it awaits payment', async () => {
       const resume = { ...bare, txHash: 'tx-1', phase: 'unpaid' as const };
       const old = { phase: 'awaiting_payment', payment: PAYMENT };
@@ -854,6 +863,16 @@ describe('CLI saved state', () => {
     expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
     expect(saved() !== null).toBe(kept);
     expect(errors().includes('tx-1')).toBe(kept);
+  });
+
+  it('keeps an expired order whose tx can still land', async () => {
+    const state = { orderId: ORDER_ID, phase: 'unpaid', txHash: 'tx-1', txExpiresAt: NEW_EXPIRES };
+    save(state);
+    const order = json(200, { phase: 'expired', updated_at: new Date(0).toISOString() });
+    stubApi({ order, horizon: text(404, '') });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+    expect(errors()).toContain('tx-1');
+    expect(saved()).toMatchObject({ ...state, expired: true });
   });
 
   it('a new purchase warns about orders that may be paid, and goes ahead', async () => {
