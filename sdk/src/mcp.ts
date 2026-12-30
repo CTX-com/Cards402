@@ -6,7 +6,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
-import { clearOrder, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
+import { clearOrder, loadSavedOrder, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
 import { Cards402Client } from './client';
 import { ResumableError, failureReason } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
@@ -104,7 +104,7 @@ const expiredNote = ({ orderId, txHash }: { orderId: string; txHash?: string }) 
 
 const resumeCommand = (orderId: string) =>
   "Finish it from a shell that has this server's CARDS402_* and OWS_* environment variables:\n" +
-  `  npx cards402 purchase --resume ${orderId}`;
+  `  npx -y cards402@latest purchase --resume ${orderId}`;
 
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   const { name, arguments: args } = request.params;
@@ -554,8 +554,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
         : `\n\nOrder ID: ${err.orderId}\n` +
           (err.mayBePaid
             ? 'Call check_order with this order_id to follow the order and collect the card.'
-            : 'There is nothing to collect yet, and no need for a new order. ' +
-              resumeCommand(err.orderId));
+            : loadSavedOrder(err.orderId)
+              ? 'There is nothing to collect yet, and no need for a new order. ' +
+                resumeCommand(err.orderId)
+              : 'There is nothing to collect, and the order could not be saved to finish it later. It is safe to buy again.');
       return {
         content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
         isError: true,

@@ -154,8 +154,8 @@ export class OrderFailedError extends Cards402Error {
 /**
  * Thrown by purchaseCardOWS and purchaseCard when the order exists but the
  * flow couldn't finish and the outcome isn't final. Pass `{ orderId, txHash,
- * phase, txExpiresAt, mayBePaid }` back as `resume` (or run `cards402 purchase
- * --resume <order-id>`) instead of buying again. `cause` is the underlying error.
+ * phase, txExpiresAt, mayBePaid }` back as `resume` instead of buying again.
+ * `cause` is the underlying error.
  *
  * `phase: 'paid'` means the payment was confirmed, or a resume was given no
  * phase; resuming only waits. With `phase: 'unpaid'` resuming pays if
@@ -182,8 +182,7 @@ export class ResumableError extends Cards402Error {
         (mayBePaid
           ? 'A payment was or may have been sent, so do not pay again or buy another card. '
           : 'No payment was taken. ') +
-        `Resume with: cards402 purchase --resume ${orderId}\n` +
-        '(from code, pass the orderId, txHash, phase, txExpiresAt and mayBePaid of this error as `resume`)',
+        'To finish it from code, pass the orderId, txHash, phase, txExpiresAt and mayBePaid of this error as `resume`.',
       'resumable',
       0,
       { orderId, reason, phase, txHash, txExpiresAt, mayBePaid },

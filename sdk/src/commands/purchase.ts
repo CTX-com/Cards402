@@ -671,6 +671,9 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
     const msg = err instanceof Error ? err.message : String(err);
     const typed = err instanceof OrderFailedError || err instanceof ResumableError;
     process.stderr.write(typed ? `\nerror: ${msg}\n` : `error: purchase failed: ${msg}\n`);
+    if (err instanceof ResumableError && loadSavedOrder(err.orderId)) {
+      process.stderr.write(`Resume with: cards402 purchase --resume ${err.orderId}\n`);
+    }
     const { status } = ((err as Error).cause ?? err) as { status?: number };
     if (saved && !origin && (status === 401 || status === 404)) {
       process.stderr.write(

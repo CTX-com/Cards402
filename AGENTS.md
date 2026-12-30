@@ -246,7 +246,7 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 
 ### After you have paid
 
-If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt, mayBePaid }`, or run `cards402 purchase --resume <order-id>`. That pays only if `mayBePaid` is false, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
+If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt, mayBePaid }`. These functions save nothing, so `cards402 purchase --resume <order-id>` is only for orders bought with the CLI or the MCP server. Resuming pays only if `mayBePaid` is false, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
 
 `OrderFailedError` (failed, refunded, rejected, expired) is final. If it has a `txHash`, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com.
 

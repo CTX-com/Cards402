@@ -220,6 +220,13 @@ describe.each(flows)('%s', (_name, purchase) => {
     expect(submitSorobanTx).toHaveBeenCalledTimes(1);
   });
 
+  it('names the fields to pass back, not a command that has no record to use', async () => {
+    stubApi({ order: json(429, {}) });
+    const { message } = await failure(purchase());
+    expect(message).toContain('orderId, txHash, phase, txExpiresAt and mayBePaid');
+    expect(message).not.toContain('--resume');
+  });
+
   it('keeps the underlying error as the cause', async () => {
     stubApi({ order: json(401, { error: 'invalid_api_key' }) });
     expect(await failure(purchase())).toMatchObject({ cause: expect.any(AuthError) });
@@ -775,6 +782,18 @@ describe('CLI saved state', () => {
     });
   });
 
+  it('prints the resume command only if the order was saved', async () => {
+    fs.chmodSync(tmpDir, 0o500);
+    stubApi({ order: json(429, {}) });
+    expect(await purchaseCommand(buy)).toBe(1);
+    expect(errors()).toContain('To finish it from code');
+    expect(errors()).not.toContain('Resume with:');
+
+    fs.chmodSync(tmpDir, 0o700);
+    expect(await purchaseCommand(buy)).toBe(1);
+    expect(errors()).toContain(`Resume with: cards402 purchase --resume ${ORDER_ID}`);
+  });
+
   it('has the order on disk once created and the hash before the send', async () => {
     let built: unknown;
     let sent: unknown;
@@ -1228,7 +1247,7 @@ describe('the MCP purchase tool', () => {
     stubApi();
     const { text } = await buy();
     expect(text).toContain('nothing to collect yet');
-    expect(text).toContain(`npx cards402 purchase --resume ${ORDER_ID}`);
+    expect(text).toContain(`npx -y cards402@latest purchase --resume ${ORDER_ID}`);
     expect(text).not.toContain('check_order');
 
     // There is no config file here: the command runs on the server's own environment variables.
@@ -1251,6 +1270,16 @@ describe('the MCP purchase tool', () => {
     vi.stubEnv('CARDS402_BASE_URL', '');
     expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
     expect(apiRequests()).toEqual(['api.test test-key']);
+  });
+
+  it('gives no resume command for an unpaid order that could not be saved', async () => {
+    vi.mocked(buildContractPaymentTx).mockRejectedValueOnce(new Error('no funds'));
+    stubApi();
+    fs.chmodSync(tmpDir, 0o500);
+    const { text } = await buy();
+    fs.chmodSync(tmpDir, 0o700);
+    expect(text).toContain('It is safe to buy again');
+    expect(text).not.toContain('--resume');
   });
 
   it('says when the order awaits approval', async () => {
@@ -1295,7 +1324,7 @@ describe('the MCP purchase tool', () => {
     stubApi({ order: awaitingPayment });
     const { text } = await check();
     expect(text).toContain('No payment was taken');
-    expect(text).toContain(`npx cards402 purchase --resume ${ORDER_ID}`);
+    expect(text).toContain(`npx -y cards402@latest purchase --resume ${ORDER_ID}`);
     stubApi({ order: json(200, { phase: 'expired', note: 'over' }) });
     expect((await check()).text).toContain('No payment was credited');
     expect(loadSavedOrder(ORDER_ID)).toBeNull();

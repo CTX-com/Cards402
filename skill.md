@@ -103,7 +103,7 @@ If the command is interrupted or fails, **do not buy again**. The order
 id is printed to stderr as soon as the order exists. Finish it with:
 
 ```bash
-npx cards402 purchase --resume <order-id>
+npx -y cards402@latest purchase --resume <order-id>
 ```
 
 This pays only if no payment was taken, otherwise it waits for the card.
