@@ -66,18 +66,20 @@ function saveStartLedger(ledger) {
   db.prepare(
     `INSERT OR REPLACE INTO system_state (key, value) VALUES ('stellar_start_ledger', ?)`,
   ).run(String(ledger));
-  // Track the wall-clock of each cursor advance so /status can tell
-  // whether the watcher is still making progress. Stored as a separate
-  // key (system_state is (key, value) only — no per-row updated_at).
-  db.prepare(
-    `INSERT OR REPLACE INTO system_state (key, value) VALUES ('stellar_start_ledger_at', ?)`,
-  ).run(new Date().toISOString());
   // Audit A-12: nudge the WAL to the main db file so a hard-crash doesn't
   // lose the cursor. PASSIVE is non-blocking and cheap; we're only
   // advancing the cursor a few times per second.
   try {
     db.prepare(`PRAGMA wal_checkpoint(PASSIVE)`).run();
   } catch (_) {}
+}
+
+// /status calls the watcher stalled when this gets old, so call it only when the read position moves.
+// Handling an event is not enough: a batch with a failing payment is handled again and again.
+function markProgress() {
+  db.prepare(
+    `INSERT OR REPLACE INTO system_state (key, value) VALUES ('stellar_start_ledger_at', ?)`,
+  ).run(new Date().toISOString());
 }
 
 function loadEventCursor() {
@@ -143,6 +145,7 @@ async function poll(onPayment, log) {
         const latest = await rpcServer.getLatestLedger();
         sl = Math.max(1, latest.sequence - 100);
         saveStartLedger(sl);
+        markProgress(); // starts the clock, so a watcher whose reads never succeed goes stale
       }
     }
 
@@ -181,16 +184,17 @@ async function poll(onPayment, log) {
     // that ledger when the batch was server-capped.
     if (typeof result.cursor === 'string' && result.cursor.length > 0) {
       saveEventCursor(result.cursor);
+      if (result.cursor !== cursor) markProgress();
       if (events.length > 0) {
-        // Keep stellar_start_ledger in sync for ops visibility — it is
-        // the value surfaced by /status as "last processed ledger" and
-        // is also the fallback if the cursor ever gets cleared.
+        // The fallback if the cursor ever gets cleared. It only moves with
+        // events, so it does not show how far the watcher has read.
         saveStartLedger(events[events.length - 1].ledger + 1);
       }
     } else if (result.latestLedger && events.length === 0) {
       // Defensive fallback for an RPC that somehow returns no cursor:
       // advance the legacy anchor so we don't re-scan the same range
       // forever. Should not happen in practice with modern Soroban RPC.
+      if (result.latestLedger !== sl) markProgress();
       saveStartLedger(result.latestLedger);
     }
 

@@ -91,7 +91,11 @@ export default function PlatformHealthPage() {
             <KpiTile
               label="Watcher age"
               value={data.watcher.age_seconds !== null ? `${data.watcher.age_seconds}s` : '—'}
-              hint={data.watcher.last_ledger ? `ledger ${data.watcher.last_ledger}` : undefined}
+              hint={
+                data.watcher.last_ledger
+                  ? `last event ledger ${data.watcher.last_ledger}`
+                  : undefined
+              }
             />
             <KpiTile
               label="Frozen"
@@ -167,7 +171,7 @@ export default function PlatformHealthPage() {
                   {data.watcher.healthy ? 'healthy' : 'degraded or stalled'}
                 </Pill>
               </div>
-              <div style={{ color: 'var(--fg-dim)' }}>Last ledger</div>
+              <div style={{ color: 'var(--fg-dim)' }}>Last event ledger</div>
               <div style={{ fontFamily: 'var(--font-mono)' }}>
                 {data.watcher.last_ledger ?? '—'}
               </div>

@@ -532,10 +532,8 @@ app.get('/status', statusLimiter, (req, res) => {
   const terminal24h = delivered24h + failed24h + refunded24h;
   const successRate24h = terminal24h > 0 ? delivered24h / terminal24h : null;
 
-  // Stellar watcher freshness. `stellar_start_ledger` advances as the
-  // watcher persists its cursor; `stellar_start_ledger_at` captures the
-  // wall clock of that update. Both rows are upserted together in
-  // saveStartLedger.
+  // Stellar watcher freshness. `stellar_start_ledger_at` is when the watcher's read position
+  // last moved (markProgress in payments/stellar.js).
   //
   // Staleness threshold: the watcher polls every POLL_MS=1500ms and
   // backs off to 4× on errors (~6s max between cursor advances under
