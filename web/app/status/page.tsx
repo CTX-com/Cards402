@@ -191,7 +191,7 @@ function deriveComponents(s: BackendStatus): ComponentRow[] {
     rows.push({
       label: 'Stellar payment watcher',
       status: 'operational',
-      note: `Last ledger cursor advanced ${age}s ago (ledger ${s.stellar_watcher.last_ledger ?? '?'}).`,
+      note: `Last moved forward ${age}s ago.`,
     });
   } else if (age < 300) {
     rows.push({

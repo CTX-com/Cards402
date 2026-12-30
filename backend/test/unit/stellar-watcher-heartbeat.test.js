@@ -1,78 +1,138 @@
-// /status reads the watcher's saved ledger and its timestamp to tell quiet from stuck.
+// Drives the real poll loop against a stubbed RPC: what it reads, and when it counts as progress.
 
 require('../helpers/env');
 process.env.WATCHER_POLL_INTERVAL_MS = '1';
 
 const { describe, it, beforeEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
-const { rpc } = require('@stellar/stellar-sdk');
+const { rpc, xdr, Address, Keypair, nativeToScVal } = require('@stellar/stellar-sdk');
 const db = require('../../src/db');
 const { startWatcher } = require('../../src/payments/stellar');
 
 const OLD = '2020-01-01T00:00:00.000Z';
-const cursorAt = (ledger) => `${BigInt(ledger) << 32n}-0000000000`;
+const SENDER = Keypair.random().publicKey();
+const cursorAt = (ledger, position = 0) =>
+  `${(BigInt(ledger) << 32n) + BigInt(position)}-0000000000`;
 
 const read = (key) => db.prepare(`SELECT value FROM system_state WHERE key = ?`).get(key)?.value;
+const write = (key, value) =>
+  db.prepare(`INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)`).run(key, value);
+const isFresh = () => read('stellar_start_ledger_at') !== OLD;
 
-function seed(ledger) {
-  for (const [key, value] of [
-    ['stellar_cursor', cursorAt(ledger)],
-    ['stellar_start_ledger', String(ledger)],
-    ['stellar_start_ledger_at', OLD],
-  ]) {
-    db.prepare(`INSERT OR REPLACE INTO system_state (key, value) VALUES (?, ?)`).run(key, value);
-  }
-}
+const payment = (ledger, position) => ({
+  id: cursorAt(ledger, position),
+  ledger,
+  txHash: `tx-${ledger}-${position}`,
+  topic: [
+    xdr.ScVal.scvSymbol('pay_usdc'),
+    nativeToScVal(Buffer.from('order-1'), { type: 'bytes' }),
+    new Address(SENDER).toScVal(),
+  ],
+  value: nativeToScVal(10_000_000n, { type: 'i128' }),
+});
 
-/** Runs the watcher until the RPC has answered three polls. */
-async function threePolls(answer) {
-  let polls = 0;
+/** Polls `count` times and returns where each request read from. */
+async function run(count, answer, onPayment = async () => {}) {
+  const requests = [];
   await new Promise((resolve) => {
     let stop;
-    const getEvents = mock.method(rpc.Server.prototype, 'getEvents', async () => {
-      if (++polls === 4) {
+    const getEvents = mock.method(rpc.Server.prototype, 'getEvents', async (request) => {
+      if (requests.length === count) {
         stop();
         getEvents.mock.restore();
-        resolve();
+        setImmediate(resolve);
+        throw new Error('stopped');
       }
-      return answer(polls);
+      requests.push(request.cursor ?? request.startLedger);
+      return answer(request, requests.length);
     });
-    stop = startWatcher(
-      async () => {},
-      () => {},
-    );
+    stop = startWatcher(onPayment, () => {});
   });
+  return requests;
 }
 
-describe('watcher heartbeat', () => {
-  beforeEach(() => seed(1000));
-
-  it('moves on while the contract has no events', async () => {
-    await threePolls((n) => ({ events: [], latestLedger: 5000, cursor: cursorAt(1000 + n) }));
-    assert.ok(Number(read('stellar_start_ledger')) >= 1003);
-    assert.ok(Date.now() - Date.parse(read('stellar_start_ledger_at')) < 60_000);
+describe('payment watcher poll loop', () => {
+  beforeEach(() => {
+    write('stellar_cursor', cursorAt(1000));
+    write('stellar_start_ledger', '1000');
+    write('stellar_start_ledger_at', OLD);
   });
 
-  it('never reports a ledger the cursor has not reached', async () => {
-    await threePolls(() => ({ events: [], latestLedger: 5000, cursor: cursorAt(1200) }));
-    assert.equal(read('stellar_start_ledger'), '1200');
-  });
-
-  it('stays old when the RPC answers but the cursor does not move', async () => {
-    await threePolls(() => ({ events: [], latestLedger: 5000, cursor: cursorAt(1000) }));
-    assert.equal(read('stellar_start_ledger_at'), OLD);
-  });
-
-  it('stays old while every poll fails', async () => {
-    await threePolls(() => {
-      throw new Error('rpc down');
+  describe('which events are read', () => {
+    it('handles each payment once across full pages and within one ledger', async () => {
+      const all = Array.from({ length: 450 }, (_, i) => payment(1001 + Math.floor(i / 300), i));
+      const seen = [];
+      const requests = await run(
+        4,
+        ({ cursor, limit }) => {
+          const from = all.findIndex((e) => e.id === cursor) + 1;
+          const events = cursor === cursorAt(2000) ? [] : all.slice(from, from + limit);
+          const full = events.length === limit;
+          return { events, cursor: full ? events.at(-1).id : cursorAt(2000), latestLedger: 2000 };
+        },
+        async ({ txid }) => seen.push(txid),
+      );
+      assert.deepEqual(requests, [cursorAt(1000), all[199].id, all[399].id, cursorAt(2000)]);
+      assert.deepEqual(
+        seen,
+        all.map((e) => e.txHash),
+      );
     });
-    assert.equal(read('stellar_start_ledger_at'), OLD);
+
+    it('starts after the last payment if the cursor is lost', async () => {
+      const events = [payment(1500, 1)];
+      await run(1, () => ({ events, cursor: events[0].id, latestLedger: 1500 }));
+      db.prepare(`DELETE FROM system_state WHERE key = 'stellar_cursor'`).run();
+      const requests = await run(1, () => ({ events: [], cursor: cursorAt(1501) }));
+      assert.deepEqual(requests, [1501]);
+    });
   });
 
-  it('keeps an unreadable cursor without touching the ledger', async () => {
-    await threePolls(() => ({ events: [], latestLedger: 5000, cursor: 'opaque-token' }));
-    assert.equal(read('stellar_cursor'), 'opaque-token');
-    assert.equal(read('stellar_start_ledger'), '1000');
+  describe('what counts as progress', () => {
+    it('a quiet contract whose cursor moves', async () => {
+      await run(3, (_, n) => ({ events: [], cursor: cursorAt(1000 + n), latestLedger: 5000 }));
+      assert.ok(isFresh());
+    });
+
+    it('a cursor in another format that moves', async () => {
+      await run(2, (_, n) => ({ events: [], cursor: `opaque-${n}`, latestLedger: 5000 }));
+      assert.ok(isFresh());
+    });
+
+    it('each payment handled while a long batch is still running', async () => {
+      const fresh = [];
+      const events = [payment(1001, 1), payment(1001, 2)];
+      await run(
+        1,
+        () => ({ events, cursor: events[1].id, latestLedger: 1001 }),
+        async () => fresh.push(isFresh()),
+      );
+      assert.deepEqual(fresh, [false, true]);
+    });
+
+    it('not an RPC whose cursor stays put', async () => {
+      await run(3, () => ({ events: [], cursor: cursorAt(1000), latestLedger: 5000 }));
+      assert.ok(!isFresh());
+    });
+
+    it('not an RPC without cursors that stays on one ledger', async () => {
+      db.prepare(`DELETE FROM system_state WHERE key = 'stellar_cursor'`).run();
+      await run(3, () => ({ events: [], latestLedger: 1000 }));
+      assert.ok(!isFresh());
+      await run(1, () => ({ events: [], latestLedger: 1001 }));
+      assert.ok(isFresh());
+    });
+
+    for (const message of [
+      'rpc down',
+      'startLedger must be within the ledger range: 4990 - 5000',
+    ]) {
+      it(`not polls that all fail with "${message}"`, async () => {
+        await run(3, () => {
+          throw new Error(message);
+        });
+        assert.ok(!isFresh());
+      });
+    }
   });
 });
