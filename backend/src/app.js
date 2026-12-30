@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator, MemoryStore } = require('express-rate-limit');
 const db = require('./db');
 const { log } = require('./lib/logger');
 const auth = require('./middleware/auth');
@@ -221,7 +221,7 @@ app.use(
 
 const adminLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 100,
+  limit: 1000,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) => res.status(429).json({ error: 'too_many_requests' }),
@@ -644,10 +644,10 @@ app.get('/status', statusLimiter, (req, res) => {
 // is enough.
 //
 // Fix: failed-auth-only rate limiter, keyed per-IP, applied BEFORE the
-// auth middleware. `skipSuccessfulRequests: true` means every 2xx
-// response is NOT counted, so legitimate agents with valid keys are
-// unaffected regardless of poll cadence. Only the attackers' 401 /
-// missing_api_key / invalid_api_key responses consume budget.
+// auth middleware. Each request is counted up front and refunded as soon
+// as auth accepts its key, so whatever a valid key's request does next
+// (4xx, 5xx, dropped stream) costs nothing. Only 401s from auth itself
+// consume budget.
 //
 // Default 60 failures per 15 minutes per IP. Generous for real agent
 // rotations or initial misconfiguration (a handful of failed attempts
@@ -658,12 +658,12 @@ app.get('/status', statusLimiter, (req, res) => {
 // fraction-of-a-percent CPU hit per IP. Env-configurable via
 // AUTH_FAILURE_LIMIT_PER_WINDOW so ops can tighten further after
 // observing real traffic.
+const authFailureStore = new MemoryStore();
 const authFailureLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: parseInt(process.env.AUTH_FAILURE_LIMIT_PER_WINDOW || '60', 10),
-  // The kernel of the fix: only count responses that didn't succeed.
-  // Legit agents polling /v1/orders/:id at 10/s never touch this budget.
-  skipSuccessfulRequests: true,
+  // Not skipFailedRequests: it refunds any early close, so hanging up would make guesses free.
+  store: authFailureStore,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_req, res) =>
@@ -690,13 +690,15 @@ if ((process.env.MPP_ENABLED || 'false') === 'true') {
 
 // Order is critical: authFailureLimiter MUST run before auth. If it
 // runs after, the bcrypt compare has already executed and the cap is
-// pointless. The limiter internally checks the counter at request
-// START — which is always before any downstream middleware — and
-// increments it once the response is flushed.
+// pointless.
 app.use('/v1', authFailureLimiter);
 
 // All /v1/* routes require a valid API key
 app.use('/v1', auth);
+app.use('/v1', (/** @type {any} */ req, _res, next) => {
+  authFailureStore.decrement(req.rateLimit.key);
+  next();
+});
 
 app.use('/v1/orders', ordersRouter);
 

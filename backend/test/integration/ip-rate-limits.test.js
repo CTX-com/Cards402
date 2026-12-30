@@ -2,26 +2,34 @@
 
 require('../helpers/env');
 process.env.MPP_CHALLENGE_RATE_LIMIT = '5';
-process.env.AUTH_FAILURE_LIMIT_PER_WINDOW = '5';
+delete process.env.AUTH_FAILURE_LIMIT_PER_WINDOW; // exercise the production default
 
 const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const http = require('node:http');
+const bcrypt = require('bcryptjs');
 const supertest = require('supertest');
-const { createTestKey, resetDb } = require('../helpers/app');
+const { createTestKey, seedOrder, resetDb } = require('../helpers/app');
 const app = require('../../src/app');
 
 let server;
 let request;
+
+const BAD_KEY = `cards402_${'0'.repeat(48)}`;
 
 const LIMITERS = [
   { name: 'claim', limit: 10, send: () => request.post('/v1/agent/claim').send({}) },
   { name: 'login', limit: 10, send: () => request.post('/auth/login').send({}) },
   { name: 'verify', limit: 20, send: () => request.post('/auth/verify').send({}) },
   { name: 'MPP challenge', limit: 5, send: () => request.get('/v1/cards/visa/0') },
-  { name: 'auth failure', limit: 5, send: () => request.get('/v1/usage') },
-  { name: 'dashboard', limit: 100, send: () => request.get('/dashboard') },
-  { name: 'internal', limit: 100, send: () => request.get('/internal/stats') },
+  {
+    name: 'auth failure',
+    limit: 60,
+    send: () => request.get('/v1/usage').set('X-Api-Key', BAD_KEY),
+  },
+  { name: 'dashboard', limit: 1000, send: () => request.get('/dashboard') },
+  { name: 'internal', limit: 1000, send: () => request.get('/internal/stats') },
   { name: 'status', limit: 180, send: () => request.get('/status') },
 ];
 
@@ -70,6 +78,83 @@ describe('per-IP rate limits', () => {
     const sameNetwork = Array.from({ length: limit + 3 }, (_, i) => `2001:db8:0:${i}::1`);
     assert.equal(await countAllowed(send, sameNetwork), limit);
     assert.equal(await countAllowed(send, ['2001:db8:0:100::1']), 1);
+  });
+
+  describe('auth failure budget', () => {
+    const LIMIT = 60;
+    const badKeysAllowed = (ip) =>
+      countAllowed(
+        () => request.get('/v1/usage').set('X-Api-Key', BAD_KEY),
+        Array(LIMIT + 3).fill(ip),
+      );
+
+    it("is not spent by a valid key's 404s", async () => {
+      const ip = `203.0.${subnet}.1`;
+      const { key } = await createTestKey();
+      for (let i = 0; i < LIMIT + 5; i++) {
+        const res = await request
+          .get('/v1/orders/missing')
+          .set('X-Api-Key', key)
+          .set('X-Forwarded-For', ip);
+        assert.equal(res.status, 404);
+      }
+      assert.equal(await badKeysAllowed(ip), LIMIT);
+    });
+
+    it("is not spent by a valid key's dropped streams", async () => {
+      const ip = `203.0.${subnet}.1`;
+      const { id, key } = await createTestKey();
+      const orderId = seedOrder({ api_key_id: id });
+      for (let i = 0; i < LIMIT + 5; i++) {
+        const stream = http.get({
+          host: '127.0.0.1',
+          port: server.address().port,
+          path: `/v1/orders/${orderId}/stream`,
+          headers: { 'X-Api-Key': key, 'X-Forwarded-For': ip },
+        });
+        const [[res], [, serverRes]] = await Promise.all([
+          once(stream, 'response'),
+          once(server, 'request'),
+        ]);
+        assert.equal(res.statusCode, 200);
+        const closed = once(serverRes, 'close');
+        stream.destroy();
+        await closed;
+      }
+      assert.equal(await badKeysAllowed(ip), LIMIT);
+    });
+
+    it('is spent by a wrong key even when the client hangs up before the answer', async (t) => {
+      const ip = `203.0.${subnet}.1`;
+      const { key } = await createTestKey();
+      // Same prefix as a real key, so auth reaches the hash compare, held here until the close.
+      const wrongKey = key.slice(0, 21) + '0'.repeat(key.length - 21);
+      let closed;
+      const compare = t.mock.method(bcrypt, 'compare', async () => {
+        await closed;
+        return false;
+      });
+      for (let i = 0; i < 10; i++) {
+        const attempt = http.get({
+          host: '127.0.0.1',
+          port: server.address().port,
+          path: '/v1/usage',
+          headers: { 'X-Api-Key': wrongKey, 'X-Forwarded-For': ip },
+        });
+        attempt.on('error', () => {});
+        const serverRes = await new Promise((resolve) => {
+          server.once('request', (req, res) => {
+            closed = once(res, 'close');
+            req.socket.destroy();
+            resolve(res);
+          });
+        });
+        await closed;
+        assert.equal(serverRes.writableEnded, false);
+      }
+      assert.equal(compare.mock.callCount(), 10);
+      assert.equal(await badKeysAllowed(ip), LIMIT - 10);
+    });
   });
 
   it('authenticated limiters count per API key, not per IP', async () => {
