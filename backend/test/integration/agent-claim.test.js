@@ -29,7 +29,7 @@ require('../helpers/env');
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { v4: uuidv4 } = require('uuid');
-const { newClient, db, resetDb, createTestKey } = require('../helpers/app');
+const { newClient, db, resetDb, createTestKey, createTestSession } = require('../helpers/app');
 const { hashClaimCode } = require('../../src/lib/claim-hash');
 
 let request;
@@ -241,5 +241,143 @@ describe('POST /v1/agent/claim — F1 decrypt failure rollback', () => {
     const retry = await request.post('/v1/agent/claim').send({ code });
     assert.equal(retry.status, 200);
     assert.equal(retry.body.api_key, 'cards402_rescued_after_fix');
+  });
+});
+
+describe('POST /v1/agent/claim — revoked key', () => {
+  beforeEach(() => resetDb());
+
+  for (const [state, sql] of [
+    ['deleted', `DELETE FROM api_keys WHERE id = ?`],
+    ['suspended', `UPDATE api_keys SET suspended = 1 WHERE id = ?`],
+    ['disabled', `UPDATE api_keys SET enabled = 0 WHERE id = ?`],
+  ]) {
+    it(`refuses the claim when the key is ${state}`, async () => {
+      const code = `c402_revoked_${state}_0123456789abcdef`;
+      const { apiKeyId } = await seedClaim({
+        code,
+        sealedPayload: passthroughSealed({ api_key: 'cards402_x', webhook_secret: 'whsec_x' }),
+      });
+      db.prepare(sql).run(apiKeyId);
+      const res = await request.post('/v1/agent/claim').send({ code });
+      assert.equal(res.status, 401);
+      assert.equal(res.body.error, 'invalid_claim');
+      assert.equal(res.body.api_key, undefined);
+      assert.equal(res.body.webhook_secret, undefined);
+    });
+  }
+});
+
+describe('POST /v1/agent/claim — key revoked through the dashboard', () => {
+  let operator;
+  beforeEach(() => {
+    resetDb();
+    operator = createOperator('operator@cards402.test');
+  });
+
+  function createOperator(email) {
+    const { token, userId } = createTestSession({ email });
+    db.prepare(`INSERT INTO dashboards (id, user_id, name) VALUES (?, ?, ?)`).run(
+      uuidv4(),
+      userId,
+      email,
+    );
+    return (method, path, body) =>
+      request[method](`/dashboard/api-keys${path}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send(body);
+  }
+
+  async function createKey() {
+    const res = await operator('post', '', { label: 'agent' });
+    assert.equal(res.status, 201);
+    return { id: res.body.id, code: res.body.claim.code };
+  }
+
+  async function ok(pending) {
+    assert.equal((await pending).status, 200);
+  }
+
+  const redeem = (code) => request.post('/v1/agent/claim').send({ code });
+
+  async function assertRefused(code) {
+    const res = await redeem(code);
+    const unknown = await redeem('c402_does_not_exist');
+    assert.equal(res.status, 401);
+    assert.equal(res.body.error, 'invalid_claim');
+    assert.deepEqual(res.body, unknown.body);
+  }
+
+  async function assertRedeems({ id, code }) {
+    const res = await redeem(code);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.api_key_id, id);
+    assert.match(res.body.api_key, /^cards402_[0-9a-f]{48}$/);
+  }
+
+  const revocations = {
+    delete: (id) => operator('delete', `/${id}`),
+    suspend: (id) => operator('post', `/${id}/suspend`),
+    disable: (id) => operator('patch', `/${id}`, { enabled: false }),
+  };
+
+  for (const [name, revoke] of Object.entries(revocations)) {
+    it(`${name}: refuses the claim, wipes its payload, leaves other keys' claims alone`, async () => {
+      const revoked = await createKey();
+      const other = await createKey();
+      await ok(revoke(revoked.id));
+
+      const row = db
+        .prepare(`SELECT used_at, sealed_payload FROM agent_claims WHERE api_key_id = ?`)
+        .get(revoked.id);
+      assert.ok(row.used_at);
+      assert.equal(row.sealed_payload, '');
+      await assertRefused(revoked.code);
+      await assertRedeems(other);
+    });
+  }
+
+  it('suspend then unsuspend: the claim stays dead', async () => {
+    const key = await createKey();
+    await ok(revocations.suspend(key.id));
+    await ok(operator('post', `/${key.id}/unsuspend`));
+    await assertRefused(key.code);
+  });
+
+  it('disable then enable: the claim stays dead', async () => {
+    const key = await createKey();
+    await ok(revocations.disable(key.id));
+    await ok(operator('patch', `/${key.id}`, { enabled: true }));
+    await assertRefused(key.code);
+  });
+
+  it('an unrelated PATCH leaves the claim valid', async () => {
+    const key = await createKey();
+    await ok(operator('patch', `/${key.id}`, { label: 'renamed' }));
+    await assertRedeems(key);
+  });
+
+  it("another tenant's revocation attempts leave the claim valid", async () => {
+    const key = await createKey();
+    const stranger = createOperator('stranger@cards402.test');
+    assert.equal((await stranger('delete', `/${key.id}`)).status, 404);
+    assert.equal((await stranger('post', `/${key.id}/suspend`)).status, 404);
+    assert.equal((await stranger('patch', `/${key.id}`, { enabled: false })).status, 404);
+    await assertRedeems(key);
+  });
+
+  it('rolls the revocation back if the claim cannot be invalidated', async () => {
+    const key = await createKey();
+    db.exec(`CREATE TEMP TRIGGER block_claim_burn BEFORE UPDATE ON agent_claims
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END`);
+    try {
+      assert.equal((await revocations.suspend(key.id)).status, 500);
+    } finally {
+      db.exec(`DROP TRIGGER block_claim_burn`);
+    }
+    assert.equal(
+      db.prepare(`SELECT suspended FROM api_keys WHERE id = ?`).get(key.id).suspended,
+      0,
+    );
   });
 });

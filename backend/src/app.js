@@ -314,8 +314,9 @@ app.post('/v1/agent/claim', claimLimiter, (req, res) => {
 
   const redeemTx = db.transaction((codeHashArg) => {
     const selectStmt = db.prepare(
-      `SELECT api_key_id, sealed_payload FROM agent_claims
-       WHERE code = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`,
+      `SELECT c.api_key_id, c.sealed_payload FROM agent_claims c
+       JOIN api_keys k ON k.id = c.api_key_id AND k.enabled = 1 AND k.suspended = 0
+       WHERE c.code = ? AND c.used_at IS NULL AND datetime(c.expires_at) > datetime('now')`,
     );
     const rowArg = /** @type {any} */ (selectStmt.get(codeHashArg));
     if (!rowArg) return null;
@@ -374,8 +375,8 @@ app.post('/v1/agent/claim', claimLimiter, (req, res) => {
     throw err;
   }
   if (!redeemResult) {
-    // invalid, expired, or already used — same generic 401 for all
-    // three buckets so probing can't distinguish them.
+    // invalid, expired, already used, or key revoked — same generic 401
+    // for every bucket so probing can't distinguish them.
     return res.status(401).json({
       error: 'invalid_claim',
       message: 'Claim code is invalid, expired, or already used.',

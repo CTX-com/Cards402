@@ -167,6 +167,19 @@ describe('per-IP rate limits', () => {
       assert.equal(compare.mock.callCount(), LIMIT);
     });
 
+    it('lets the IP back in once the window ends', async (t) => {
+      const ip = `203.0.${subnet}.1`;
+      const { key } = await createTestKey();
+      const send = (k) => request.get('/v1/usage').set('X-Api-Key', k).set('X-Forwarded-For', ip);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      await badKeysAllowed(ip);
+      t.mock.timers.tick(15 * 60 * 1000 - 1000);
+      assert.equal((await send(key)).status, 429);
+      t.mock.timers.tick(1001);
+      assert.equal((await send(key)).status, 200);
+      assert.equal(await badKeysAllowed(ip), LIMIT);
+    });
+
     it('is not spent by 100 simultaneous valid requests on warm connections', async () => {
       const { id, key } = await createTestKey();
       // Production hash cost, so all 100 are waiting on the compare at once.

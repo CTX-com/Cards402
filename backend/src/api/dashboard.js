@@ -26,6 +26,21 @@ const router = Router();
 
 router.use(requireAuth, requireDashboard);
 
+// Runs a write that revokes an api key and burns its unredeemed claims in one
+// transaction, so re-enabling the key later can't revive a claim code.
+function revokeKey(apiKeyId, runWrite) {
+  return db.transaction(() => {
+    const result = runWrite();
+    if (result.changes > 0) {
+      db.prepare(
+        `UPDATE agent_claims SET used_at = ?, sealed_payload = ''
+         WHERE api_key_id = ? AND used_at IS NULL`,
+      ).run(new Date().toISOString(), apiKeyId);
+    }
+    return result;
+  })();
+}
+
 // Short-string sanitiser for user-supplied note/label fields. Three jobs:
 //   1. Reject anything that isn't a string — an array or object would
 //      otherwise coerce to "a,b" or "[object Object]" on stringify and
@@ -657,11 +672,14 @@ router.patch('/api-keys/:id', requirePermission('agent:update'), async (req, res
   const sets = Object.keys(fields)
     .map((k) => `${k} = @${k}`)
     .join(', ');
-  db.prepare(`UPDATE api_keys SET ${sets} WHERE id = @id AND dashboard_id = @dashboard_id`).run({
-    id: req.params.id,
-    dashboard_id: req.dashboard.id,
-    ...fields,
-  });
+  const update = () =>
+    db.prepare(`UPDATE api_keys SET ${sets} WHERE id = @id AND dashboard_id = @dashboard_id`).run({
+      id: req.params.id,
+      dashboard_id: req.dashboard.id,
+      ...fields,
+    });
+  if (fields.enabled === 0) revokeKey(req.params.id, update);
+  else update();
 
   // Include the previous values for every field that's actually
   // changing, so a post-incident forensics run can reconstruct the
@@ -680,9 +698,11 @@ router.patch('/api-keys/:id', requirePermission('agent:update'), async (req, res
 
 // DELETE /dashboard/api-keys/:id
 router.delete('/api-keys/:id', requirePermission('agent:delete'), (req, res) => {
-  const result = db
-    .prepare(`DELETE FROM api_keys WHERE id = ? AND dashboard_id = ?`)
-    .run(req.params.id, req.dashboard.id);
+  const result = revokeKey(req.params.id, () =>
+    db
+      .prepare(`DELETE FROM api_keys WHERE id = ? AND dashboard_id = ?`)
+      .run(req.params.id, req.dashboard.id),
+  );
   if (result.changes === 0) return res.status(404).json({ error: 'not_found' });
   bizEvent('dashboard.key_deleted', {
     dashboard_id: req.dashboard.id,
@@ -698,9 +718,11 @@ router.delete('/api-keys/:id', requirePermission('agent:delete'), (req, res) => 
 
 // POST /dashboard/api-keys/:id/suspend
 router.post('/api-keys/:id/suspend', requirePermission('agent:suspend'), (req, res) => {
-  const result = db
-    .prepare(`UPDATE api_keys SET suspended = 1 WHERE id = ? AND dashboard_id = ?`)
-    .run(req.params.id, req.dashboard.id);
+  const result = revokeKey(req.params.id, () =>
+    db
+      .prepare(`UPDATE api_keys SET suspended = 1 WHERE id = ? AND dashboard_id = ?`)
+      .run(req.params.id, req.dashboard.id),
+  );
   if (result.changes === 0) return res.status(404).json({ error: 'not_found' });
 
   const now = new Date().toISOString();

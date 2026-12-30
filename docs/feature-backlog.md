@@ -221,8 +221,6 @@ interface + §security model`.
   account address holding the operational float, so anyone can verify
   Cards402 is solvent in real time. Strongest possible signal for a
   non-custodial platform.
-- **Bug bounty on HackerOne or Intigriti.** Current security page says we
-  pay bounties — make it a real, public program.
 
 ## Growth & distribution
 
