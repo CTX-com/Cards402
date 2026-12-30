@@ -37,12 +37,7 @@ const PILLARS = [
   {
     eyebrow: 'Webhooks',
     title: 'HMAC signed, replay protected.',
-    body: 'Outgoing webhooks carry X-Cards402-Signature (HMAC-SHA256 over timestamp + body) and X-Cards402-Timestamp. The documented client reference rejects anything older than five minutes. Webhook secrets rotate automatically on key revocation.',
-  },
-  {
-    eyebrow: 'Circuit breaker',
-    title: 'Fail-closed on the upstream.',
-    body: 'The fulfilment pipeline has a three-strike circuit breaker. After three consecutive upstream failures we freeze new orders and return 503 until an operator manually unfreezes. This stops cascading failures from draining agent wallets against a broken pipe.',
+    body: 'Outgoing webhooks carry X-Cards402-Signature (HMAC-SHA256 over timestamp + body) and X-Cards402-Timestamp. The documented client reference rejects anything older than five minutes.',
   },
   {
     eyebrow: 'Infrastructure',
