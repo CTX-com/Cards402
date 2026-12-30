@@ -242,7 +242,7 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 | 429  | `rate_limit_exceeded`             | 60 orders/hour or 600 polls/min exceeded          |
 | 429  | `too_many_failed_auth_attempts`   | 60 missing or wrong keys from this IP in 15 min   |
 | 429  | `too_many_requests`               | Another endpoint's own request limit exceeded     |
-| 503  | `service_temporarily_unavailable` | System frozen after repeated failures             |
+| 503  | `service_temporarily_unavailable` | New orders are paused                             |
 
 ## Idempotency
 

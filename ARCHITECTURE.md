@@ -134,7 +134,7 @@ After `STUCK_RETRY_AFTER_MS = 2 min` of inactivity the reconciler retries the ne
 ### Failure modes
 
 - **Any fulfillment step throws** → order moves to `failed`, `error` is recorded, `scheduleRefund(orderId)` queues a refund to `sender_address` in the same asset the agent paid with (USDC if `payment_asset = 'usdc_soroban'`, XLM if `'xlm_soroban'`). The refund txid is stored in `refund_stellar_txid` in the DB (the original payment txid stays in `stellar_txid`) and exposed to agents on `GET /v1/orders/:id` as `refund.stellar_txid` (nested object).
-- **3 consecutive failures** → system freezes. `/v1/orders` returns 503. Owner unfreezes via `POST /admin/system/unfreeze`.
+- **Manual freeze** (`system_state.frozen = '1'`) → `/v1/orders` returns 503. Nothing sets this automatically. Owner unfreezes via `POST /admin/system/unfreeze`.
 - **Payment never arrives** → the order expires after 2 hours (`expireStaleOrders` in `jobs.js`) and moves to `expired`; no funds were taken.
 - **Approval times out** → `expireApprovalRequests` moves the approval to `expired` and the order to `rejected` after 2 hours.
 - **Unmatched payment** (payment event whose `order_id` doesn't exist, or for a non-`pending_payment` order) → row written to `unmatched_payments` for manual or automated refund.
@@ -236,7 +236,7 @@ vcc bounds in-flight fulfillment jobs at `VCC_MAX_CONCURRENT_JOBS` (default 3) s
 - **Webhook secrets** — per-api-key HMAC-SHA256, canonical signed string is `"<timestamp>.<body>"`. Retry queue in `webhook_queue` with 3 attempts at 30s/5m/30m; consumers must be idempotent.
 - **SSRF protection** — webhook and vcc callback URLs are validated via DNS lookup + private-IP blocklist at both creation and fire time. `lib/ssrf.js`.
 - **Rate limits** — 60 orders/hr/key on `/v1/orders`; 600 polls/min/key on `/v1/orders/:id`; 1000 admin req/15min by IP; 60 requests with a missing or wrong API key/15min by IP on `/v1`.
-- **Spend limits** — enforced per api key against settled spend + in-flight orders before accepting a new request. Auto-freeze after 3 consecutive fulfillment failures.
+- **Spend limits** — enforced per api key against settled spend + in-flight orders before accepting a new request.
 - **Refund queue** — `jobs.js reconcileOrderingFulfillment` hard-fails and queues refunds for orders that exhaust `MAX_FULFILLMENT_ATTEMPTS = 3` retries or exceed `STUCK_FAIL_AFTER_MS = 10min`.
 
 ---
