@@ -176,8 +176,7 @@ describe('GET /dashboard/stream', () => {
     assert.deepEqual(await receivedByB(), []);
   });
 
-  it('freeze and unfreeze send every dashboard a refresh with no details', async () => {
-    emit('system', { frozen: true, consecutive_failures: 3 });
+  it('unfreeze sends every dashboard a refresh with no details', async () => {
     const { token } = createTestSession({ email: OWNER_EMAIL });
     const res = await request
       .post('/dashboard/platform/unfreeze')
@@ -185,7 +184,7 @@ describe('GET /dashboard/stream', () => {
       .send({ reason: 'upstream outage is over' });
     assert.equal(res.status, 200);
 
-    assert.deepEqual(await receivedByA(), [REFRESH, REFRESH]);
-    assert.deepEqual(await receivedByB(), [REFRESH, REFRESH]);
+    assert.deepEqual(await receivedByA(), [REFRESH]);
+    assert.deepEqual(await receivedByB(), [REFRESH]);
   });
 });

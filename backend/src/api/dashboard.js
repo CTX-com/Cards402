@@ -78,7 +78,7 @@ const ORDER_CHANGE_EVENTS = new Set([
 // GET /dashboard/stream — Server-Sent Events feed of state changes
 // scoped to this user's dashboard. Events about one of its api_keys or
 // the dashboard itself are sent in full. Changes to its orders that
-// lack a key id, and system-wide freeze changes, are sent as an empty
+// lack a key id, and a platform unfreeze, are sent as an empty
 // 'refresh'. Everything else is dropped. Clients should refetch their
 // full state on any event.
 router.get('/stream', (req, res) => {
@@ -198,8 +198,10 @@ router.get('/stream', (req, res) => {
       return;
     }
 
-    const systemChanged = evt.type === 'system' || evt.name === 'platform.unfreeze';
-    if (systemChanged || (ORDER_CHANGE_EVENTS.has(evt.name) && ownsOrder(evt.fields.order_id))) {
+    if (
+      evt.name === 'platform.unfreeze' ||
+      (ORDER_CHANGE_EVENTS.has(evt.name) && ownsOrder(evt.fields.order_id))
+    ) {
       send('refresh', {});
     }
   });

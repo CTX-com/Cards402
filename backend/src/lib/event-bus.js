@@ -28,9 +28,6 @@
 //     - fired on key lifecycle events: created, suspended, unsuspended,
 //       rotated, deleted
 //
-//   { type: 'system', frozen, consecutive_failures, at }
-//     - fired when the system-state row changes
-//
 // Consumers that only care about a subset filter on `type`.
 
 const { EventEmitter } = require('events');
