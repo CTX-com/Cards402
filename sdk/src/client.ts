@@ -17,6 +17,7 @@ import {
   WaitTimeoutError,
   AuthError as AuthErrorCtor,
   EXPIRED_REASON,
+  failureReason,
 } from './errors';
 
 export interface Budget {
@@ -420,7 +421,7 @@ export class Cards402Client {
             payload.phase === 'refunded' ||
             payload.phase === 'rejected'
           ) {
-            throw new OrderFailedError(orderId, payload.error ?? payload.phase, payload.refund);
+            throw new OrderFailedError(orderId, failureReason(payload), payload.refund);
           }
           if (payload.phase === 'expired') {
             throw new OrderFailedError(orderId, EXPIRED_REASON, undefined, undefined, true);
@@ -447,7 +448,7 @@ export class Cards402Client {
       if (order.phase === 'ready' && order.card) return order.card;
 
       if (order.phase === 'failed' || order.phase === 'refunded' || order.phase === 'rejected') {
-        throw new OrderFailedError(orderId, order.error ?? order.phase, order.refund);
+        throw new OrderFailedError(orderId, failureReason(order), order.refund);
       }
 
       if (order.phase === 'expired') {

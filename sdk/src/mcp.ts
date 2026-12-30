@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
 import { clearOrder, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
 import { Cards402Client } from './client';
-import { ResumableError } from './errors';
+import { ResumableError, failureReason } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
 // The `with { type: 'json' }` import lets tsc emit a real assertion and
 // bun/node24 load it as JSON.
@@ -597,12 +597,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       }
       if (order.error) {
         lines.push('');
-        // Older backends, and the orders they saved, claim this without knowing it.
-        const error = order.error.replace(
-          'No funds were taken.',
-          'If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
-        );
-        lines.push(`Error: ${error}`);
+        lines.push(`Error: ${failureReason(order)}`);
       }
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);

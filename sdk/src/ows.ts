@@ -31,7 +31,13 @@ import {
 } from '@stellar/stellar-sdk';
 
 import type { CardDetails, Cards402Client, PaymentInstructions } from './client';
-import { ResumableError, OrderFailedError, EXPIRED_REASON, type Cards402Error } from './errors';
+import {
+  ResumableError,
+  OrderFailedError,
+  EXPIRED_REASON,
+  failureReason,
+  type Cards402Error,
+} from './errors';
 import {
   buildContractPaymentTx,
   submitSorobanTx,
@@ -709,7 +715,7 @@ export async function completePurchase(
       throw await expired();
     }
     if (status.phase === 'failed' || status.phase === 'refunded' || status.phase === 'rejected') {
-      throw new OrderFailedError(orderId, status.error ?? status.phase, status.refund);
+      throw new OrderFailedError(orderId, failureReason(status), status.refund);
     }
     if (status.phase === 'awaiting_approval') {
       if (!txHash) settle(false);

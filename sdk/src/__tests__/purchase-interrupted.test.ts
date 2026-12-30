@@ -39,6 +39,7 @@ import { Horizon, Keypair } from '@stellar/stellar-sdk';
 import { purchaseCardOWS, type PurchaseCardOwsOpts } from '../ows';
 import { purchaseCard } from '../stellar';
 import { buildContractPaymentTx, submitSorobanTx } from '../soroban';
+import { Cards402Client } from '../client';
 import { AuthError, OrderFailedError, ResumableError } from '../errors';
 import { saveCards402Config } from '../config';
 import { loadLastOrder, loadSavedOrder, purchaseCommand } from '../commands/purchase';
@@ -74,6 +75,9 @@ const awaitingPayment = json(200, { phase: 'awaiting_payment', payment: PAYMENT 
 
 const approvalNeeded = json(202, { order_id: ORDER_ID, phase: 'awaiting_approval' });
 const ready = event({ phase: 'ready', card: CARD });
+/** What older backends stored on orders that were paid and then failed. */
+const OLD_ERROR =
+  'The payment window expired before the order could be fulfilled. No funds were taken.';
 /** Long past, for a tx from an earlier run. */
 const EXPIRES = 1_000;
 const NEW_EXPIRES = Math.floor(Date.now() / 1000) + 90;
@@ -208,6 +212,27 @@ describe.each(flows)('%s', (_name, purchase) => {
       expect(await failure(purchase({ resume: ORDER_ID }))).toBeInstanceOf(OrderFailedError);
     },
   );
+
+  it.each([
+    ['failed', false],
+    ['refunded', false],
+    ['rejected', true],
+  ])('repeats that no funds were taken for a %s order: %s', async (phase, repeats) => {
+    const order = { phase, error: OLD_ERROR };
+    for (const stream of [event(order), networkDown]) {
+      stubApi({ stream, order: json(200, order) });
+      const errors = [
+        await failure(purchase()),
+        await failure(purchase({ resume: ORDER_ID })),
+        await failure(new Cards402Client(common).waitForCard(ORDER_ID)),
+      ];
+      for (const err of errors) {
+        expect(err).toBeInstanceOf(OrderFailedError);
+        expect(err.message.includes('No funds were taken')).toBe(repeats);
+        expect(err.message.includes('contact support@cards402.com')).toBe(!repeats);
+      }
+    }
+  });
 
   it('leaves a failure to create the order alone', async () => {
     stubApi({ create: json(500, { error: 'internal_error' }) });
@@ -657,6 +682,7 @@ describe('no order is paid twice', () => {
         updated_at: new Date(Date.now() - HOUR * 1000).toISOString(),
         ...(phase === 'awaiting_payment' && { payment: PAYMENT }),
         ...(phase === 'ready' && { card: CARD }),
+        ...(['failed', 'refunded'].includes(phase) && { error: OLD_ERROR }),
       };
       stubApi({ order: json(200, order), stream: json(401, {}), ...ledgers[ledger]!() });
       const err = await flows[0][1]({ resume: kept[fields]!(interrupted) }).then(
@@ -875,6 +901,13 @@ describe('CLI saved state', () => {
     expect(saved()).toMatchObject({ ...state, expired: true });
   });
 
+  it('does not print that no funds were taken for an order that failed', async () => {
+    stubApi({ stream: event({ phase: 'failed', error: OLD_ERROR }) });
+    expect(await purchaseCommand(buy)).toBe(1);
+    expect(errors()).toContain('contact support@cards402.com');
+    expect(errors()).not.toContain('No funds were taken');
+  });
+
   it('a new purchase warns about orders that may be paid, and goes ahead', async () => {
     save({ orderId: 'order-paid', phase: 'paid', txHash: 'tx-paid' });
     fs.writeFileSync(
@@ -1090,11 +1123,9 @@ describe('the MCP purchase tool', () => {
   });
 
   it('check_order does not repeat that no funds were taken when there is no saved record', async () => {
-    const old =
-      'The payment window expired before the order could be fulfilled. No funds were taken.';
     for (const order of [
       { phase: 'expired', note: 'Payment window expired. No funds were taken.' },
-      { phase: 'failed', error: old },
+      { phase: 'failed', error: OLD_ERROR },
     ]) {
       stubApi({ order: json(200, order) });
       const { text } = await check();

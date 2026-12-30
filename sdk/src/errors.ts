@@ -110,6 +110,18 @@ export class AuthError extends Cards402Error {
 export const EXPIRED_REASON = 'the payment window expired before a payment was credited';
 
 /**
+ * Why the server says an order failed. Stored errors can say that no funds were taken for an order
+ * that was paid; that is only certain when the owner rejected it.
+ */
+export function failureReason({ phase, error }: { phase: string; error?: string }): string {
+  if (!error || phase === 'rejected') return error || phase;
+  return error.replace(
+    'No funds were taken.',
+    'If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
+  );
+}
+
+/**
  * Order failed during fulfillment. A refund may be in progress. `mayBePaid` is true when the order
  * expired although a payment was or may have been taken; `txHash` is that payment, if known.
  */
