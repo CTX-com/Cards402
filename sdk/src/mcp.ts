@@ -13,6 +13,7 @@ import {
   purchaseCardOWS,
 } from './ows';
 import { Cards402Client } from './client';
+import { ResumableError } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
 // The `with { type: 'json' }` import lets tsc emit a real assertion and
 // bun/node24 load it as JSON.
@@ -542,8 +543,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : err instanceof Error
             ? err.message.slice(0, 200)
             : 'Purchase failed';
+      const nextStep =
+        err instanceof ResumableError
+          ? `\n\nOrder ID: ${err.orderId}\nCall check_order with this order_id to follow the order and collect the card.`
+          : '';
       return {
-        content: [{ type: 'text', text: `Error purchasing card: ${message}` }],
+        content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
         isError: true,
       };
     }

@@ -55,6 +55,7 @@ export {
   OrderFailedError,
   WaitTimeoutError,
   ResumableError,
+  MppRedeemError,
 } from './errors';
 
 export { InsufficientFeeError } from './soroban';

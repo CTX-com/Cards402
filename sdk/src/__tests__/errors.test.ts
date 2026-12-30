@@ -165,10 +165,14 @@ describe('parseApiError', () => {
     expect(sle.spent).toBe('100.00');
   });
 
-  it('returns RateLimitError for rate_limit_exceeded', () => {
-    const err = parseApiError(429, { error: 'rate_limit_exceeded' });
-    expect(err).toBeInstanceOf(RateLimitError);
-  });
+  it.each(['rate_limit_exceeded', 'too_many_failed_auth_attempts', 'too_many_requests'])(
+    'returns RateLimitError for %s, keeping its code and message',
+    (code) => {
+      const err = parseApiError(429, { error: code, message: 'Wait a few minutes.' });
+      expect(err).toBeInstanceOf(RateLimitError);
+      expect(err).toMatchObject({ code, status: 429, message: 'Wait a few minutes.' });
+    },
+  );
 
   it('returns ServiceUnavailableError for service_temporarily_unavailable', () => {
     const err = parseApiError(503, { error: 'service_temporarily_unavailable', message: 'frozen' });

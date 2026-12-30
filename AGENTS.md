@@ -242,6 +242,10 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 | 429  | `rate_limit_exceeded`             | 60 orders/hour or 600 polls/min exceeded          |
 | 503  | `service_temporarily_unavailable` | System frozen after repeated failures             |
 
+### After you have paid
+
+If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase }`, or run `cards402 purchase --resume <order-id>`. Only `OrderFailedError` (failed, refunded, rejected, expired) is final. In MCP, call `check_order` with the order id from the error text.
+
 ## Idempotency
 
 Always send `Idempotency-Key: <uuid>` on `POST /v1/orders`. If the request fails at the network level and you retry with the same key within 24 hours, you'll get the original response — not a duplicate order.

@@ -12,6 +12,7 @@ import {
   StrKey,
 } from '@stellar/stellar-sdk';
 import type { CardDetails, PaymentInstructions } from './client';
+import type { PurchaseCardOwsOpts } from './ows';
 import {
   buildContractPaymentTx,
   submitSorobanTx,
@@ -152,8 +153,9 @@ export async function payViaContract(opts: PayOpts): Promise<string> {
 
 /**
  * Full purchase flow with a raw keypair: create order → invoke contract →
- * wait for card. Pass `resume: { orderId, payment }` to re-enter a partially
- * completed flow without creating a new order (S-9).
+ * wait for card. Failures after a payment was or may have been sent are thrown
+ * as ResumableError; pass its `{ orderId, txHash, phase }` as `resume` to pick
+ * the order back up. `resume` takes the same shapes as in purchaseCardOWS.
  */
 export async function purchaseCard(opts: {
   apiKey: string;
@@ -163,40 +165,27 @@ export async function purchaseCard(opts: {
   baseUrl?: string;
   networkPassphrase?: string;
   sorobanRpcUrl?: string;
-  resume?: { orderId: string; payment: PaymentInstructions };
+  resume?: PurchaseCardOwsOpts['resume'];
   waitForCardOpts?: { timeoutMs?: number; intervalMs?: number };
 }): Promise<CardDetails & { order_id: string }> {
   const { Cards402Client } = await import('./client');
+  const { completePurchase } = await import('./ows');
   const client = new Cards402Client({ apiKey: opts.apiKey, baseUrl: opts.baseUrl });
   const paymentAsset = opts.paymentAsset ?? 'usdc';
 
-  let orderId: string;
-  let payment: PaymentInstructions;
-
-  if (opts.resume) {
-    orderId = opts.resume.orderId;
-    payment = opts.resume.payment;
-    const status = await client.getOrder(orderId);
-    if (status.phase !== 'awaiting_payment') {
-      const card = await client.waitForCard(orderId, opts.waitForCardOpts);
-      return { ...card, order_id: orderId };
-    }
-  } else {
-    const order = await client.createOrder({ amount_usdc: opts.amountUsdc });
-    orderId = order.order_id;
-    payment = order.payment;
-  }
-
-  await payViaContract({
-    walletSecret: opts.walletSecret,
-    payment,
-    paymentAsset,
-    networkPassphrase: opts.networkPassphrase,
-    sorobanRpcUrl: opts.sorobanRpcUrl,
-  });
-
-  const card = await client.waitForCard(orderId, opts.waitForCardOpts);
-  return { ...card, order_id: orderId };
+  return completePurchase(
+    client,
+    opts,
+    (payment) =>
+      payViaContract({
+        walletSecret: opts.walletSecret,
+        payment,
+        paymentAsset,
+        networkPassphrase: opts.networkPassphrase,
+        sorobanRpcUrl: opts.sorobanRpcUrl,
+      }),
+    { wrapUnsent: false },
+  );
 }
 
 // Back-compat aliases — the pre-V3 SDK exposed these names. Keep them around

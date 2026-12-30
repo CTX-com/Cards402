@@ -116,9 +116,9 @@ function lastOrderFile(): string {
  *              to capture one. Absent if the error fired before submit
  *              (e.g. trustline add failed).
  * - `phase`:   'unpaid' if the payment submit didn't reach confirmed-
- *              on-ledger, 'paid' if the client saw it land but the
- *              post-payment wait/step failed. Mirrors the field on
- *              ResumableError.
+ *              on-ledger, 'paid' if the client saw it land (or resumed
+ *              without knowing) but the post-payment wait/step failed.
+ *              Mirrors the field on ResumableError.
  * - `savedAt`: ISO-8601 of the save. Used by the resume path to decide
  *              how aggressively to retry — if the save is older than
  *              the Soroban inclusion window, a still-missing tx is
@@ -217,8 +217,9 @@ export function loadLastOrder(): LastOrderState | null {
   }
 }
 
-function clearLastOrder(): void {
+function clearLastOrder(orderId: string): void {
   try {
+    if (loadLastOrder()?.orderId !== orderId) return;
     fs.unlinkSync(lastOrderFile());
   } catch {
     /* non-fatal */
@@ -430,29 +431,39 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
       vaultPath,
       ...(resumeArg ? { resume: resumeArg } : {}),
     });
-    clearLastOrder();
+    clearLastOrder(card.order_id);
     printCard(card);
     return 0;
   } catch (err) {
     if (err instanceof OrderFailedError) {
       process.stderr.write(`\nerror: ${err.message}\n`);
-      clearLastOrder();
+      clearLastOrder(err.orderId);
       return 1;
     }
     if (err instanceof ResumableError) {
       // Preserve the full context — txHash + phase — so the next
       // --resume run can decide whether the prior submit landed.
-      saveLastOrder({
-        orderId: err.orderId,
-        txHash: err.txHash,
-        phase: err.phase,
-      });
+      const saved = loadLastOrder();
+      const paid = (o: { phase?: string; txHash?: string }) => o.phase === 'paid' || !!o.txHash;
+      // Another order's payment is worth more than a bare --resume id or an order nothing was sent for.
+      const keepSaved =
+        saved !== null &&
+        saved.orderId !== err.orderId &&
+        paid(saved) &&
+        (!!args.resume || !paid(err));
+      if (!keepSaved) {
+        saveLastOrder({
+          orderId: err.orderId,
+          txHash: err.txHash,
+          phase: err.phase,
+        });
+      }
       process.stderr.write(`\nerror: ${err.message}\n`);
       process.stderr.write(
         `\nYour payment may still be processing on-chain. The cards402 backend will\n` +
           `credit the order if the transaction finalizes. Resume with:\n\n` +
-          `  cards402 purchase --resume ${err.orderId}\n\n` +
-          `(saved to ~/.cards402/last-order)\n`,
+          `  cards402 purchase --resume ${err.orderId}\n` +
+          (keepSaved ? '' : `\n(saved to ~/.cards402/last-order)\n`),
       );
       return 1;
     }

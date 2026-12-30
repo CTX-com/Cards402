@@ -46,6 +46,8 @@ When invoked:
    });
    ```
 
+   If this throws a `ResumableError`, the order exists and may already be paid. Do not buy again. Call `purchaseCardOWS` again with `resume: { orderId: err.orderId, txHash: err.txHash, phase: err.phase }`.
+
 5. Display the card details:
 
    ```

@@ -120,18 +120,33 @@ import {
   ServiceUnavailableError,
   InvalidAmountError,
   OrderFailedError,
-  WaitTimeoutError,
+  ResumableError,
 } from 'cards402';
 
 try {
   const card = await purchaseCardOWS({ ... });
 } catch (err) {
-  if (err instanceof SpendLimitError) { /* cap reached — ask owner to raise */ }
-  else if (err instanceof OrderFailedError) { /* check err.refund for refund tx */ }
-  else if (err instanceof WaitTimeoutError) { /* network flake or stalled fulfillment */ }
+  if (err instanceof ResumableError) { /* order exists, maybe paid — resume it, don't buy again */ }
+  else if (err instanceof OrderFailedError) { /* final — check err.refund for refund tx */ }
+  else if (err instanceof SpendLimitError) { /* cap reached — ask owner to raise */ }
   else if (err instanceof AuthError) { /* bad key */ }
 }
 ```
+
+### Picking up an interrupted purchase
+
+Once a payment was or may have been sent, `purchaseCardOWS` and `purchaseCard` throw a `ResumableError` for anything that isn't a final outcome: rate limits, 5xx, a rejected key, network errors, timeouts. **Do not buy again.** Save its fields and pass them back:
+
+```typescript
+const { orderId, txHash, phase } = err;
+const card = await purchaseCardOWS({ ...opts, resume: { orderId, txHash, phase } });
+```
+
+With `phase: 'paid'` this only waits for the card. With `phase: 'unpaid'` it checks `txHash` on the ledger first and pays again only if that transaction did not go through. The underlying error is in `err.cause`. From the CLI, run `cards402 purchase --resume <order-id>`.
+
+A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. `waitForCard` called directly throws the underlying error, such as `WaitTimeoutError`.
+
+`mppCharge` throws `MppRedeemError` instead, with the `url`, `challengeId`, `txHash` and, if known, `receiptUrl` needed to redeem the payment.
 
 ## Keeping card details safe
 

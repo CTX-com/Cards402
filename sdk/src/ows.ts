@@ -30,8 +30,8 @@ import {
   type Transaction,
 } from '@stellar/stellar-sdk';
 
-import type { CardDetails, PaymentInstructions } from './client';
-import { ResumableError, OrderFailedError, Cards402Error } from './errors';
+import type { CardDetails, Cards402Client, PaymentInstructions } from './client';
+import { ResumableError, OrderFailedError } from './errors';
 import {
   buildContractPaymentTx,
   submitSorobanTx,
@@ -408,6 +408,8 @@ const PAY_VIA_CONTRACT_MAX_ATTEMPTS = 3;
  */
 const PAY_VIA_CONTRACT_RETRY_DELAY_MS = 6_000;
 
+type SubmitError = Error & { txHash?: string; failedTxHash?: string; dropped?: boolean };
+
 export async function payViaContractOWS(
   opts: PayViaContractOwsOpts,
   deps: PayViaContractOwsDeps = {},
@@ -453,30 +455,37 @@ export async function payViaContractOWS(
   // purchaseCardOWS's caller-side handling stays correct.
   let preservedSequence: string | undefined;
   let suggestedFee: string | undefined;
+  let droppedHash: string | undefined;
   let lastErr: unknown;
   for (let attempt = 0; attempt < PAY_VIA_CONTRACT_MAX_ATTEMPTS; attempt++) {
-    const { tx, server } = await buildTx({
-      contractId: payment.contract_id,
-      fn,
-      fromPublicKey: publicKey,
-      amountStroops,
-      orderId: payment.order_id,
-      networkPassphrase,
-      rpcUrl: sorobanRpcUrl,
-      preservedSequence,
-      fee: suggestedFee,
-    });
-    // Capture the sequence this tx uses BEFORE signing / submitting.
-    // On retry we'll feed this back in as preservedSequence so the
-    // next build lands on the same number.
-    const thisSeq = tx.sequence;
-
-    signTx(tx, walletName, publicKey, passphrase, vaultPath);
-
+    let thisSeq: string | undefined;
     try {
+      const { tx, server } = await buildTx({
+        contractId: payment.contract_id,
+        fn,
+        fromPublicKey: publicKey,
+        amountStroops,
+        orderId: payment.order_id,
+        networkPassphrase,
+        rpcUrl: sorobanRpcUrl,
+        preservedSequence,
+        fee: suggestedFee,
+      });
+      // Capture the sequence this tx uses BEFORE signing / submitting.
+      // On retry we'll feed this back in as preservedSequence so the
+      // next build lands on the same number.
+      thisSeq = tx.sequence;
+
+      signTx(tx, walletName, publicKey, passphrase, vaultPath);
+
       return await submitTx(tx, server, getHorizonUrl(networkPassphrase));
     } catch (err) {
       lastErr = err;
+      const { txHash, failedTxHash, dropped } = err as SubmitError;
+      // A failed retry can mean the earlier tx landed after all, so keep its hash to check.
+      if (droppedHash && !txHash && !failedTxHash) {
+        Object.assign(err as Error, { txHash: droppedHash, dropped: true });
+      }
       // Fee too low — retry with the network's required fee as floor.
       // The tx was rejected pre-apply so no sequence was consumed;
       // grab a fresh one on the next build (don't set preservedSequence).
@@ -485,7 +494,6 @@ export async function payViaContractOWS(
         suggestedFee = err.requiredFee;
         continue;
       }
-      const dropped = (err as Error & { dropped?: boolean })?.dropped === true;
       // Not dropped → propagate. This covers on-chain failures
       // (sequence already consumed, retry would fail tx_bad_seq),
       // validation errors (same error on retry), and the
@@ -497,6 +505,7 @@ export async function payViaContractOWS(
       // Dropped pre-apply. Reuse this sequence for the next build
       // so the retry is mutually exclusive with the prior tx.
       preservedSequence = thisSeq;
+      droppedHash = txHash;
       // No more attempts budgeted → surface the last error.
       if (attempt >= PAY_VIA_CONTRACT_MAX_ATTEMPTS - 1) throw err;
       // Small delay before retry so any in-flight original gets one
@@ -519,6 +528,10 @@ export async function payViaContractOWS(
 export const payVCCOWS = payViaContractOWS;
 /** @deprecated Kept for one migration cycle. */
 export type PayVCCOwsOpts = PayViaContractOwsOpts;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 // ── All-in-one ────────────────────────────────────────────────────────────────
 
@@ -544,7 +557,7 @@ export interface PurchaseCardOwsOpts {
    *                                resubmit.
    *
    *   - { orderId, txHash,       — caller has the txHash from a prior
-   *       phase }                  ResumableError. purchaseCardOWS
+   *       phase }                  ResumableError. If phase is 'unpaid',
    *                                checks whether that tx landed on
    *                                the ledger and, if not, re-fetches
    *                                the order's payment instructions
@@ -570,7 +583,7 @@ export interface PurchaseCardOwsOpts {
  * Full purchase flow using an OWS wallet: create order → pay the receiver
  * contract on Stellar → wait for card. Any failure after the order exists
  * is wrapped as a ResumableError so the caller can retry via `--resume`
- * without minting a new order.
+ * without minting a new order, except a final outcome (OrderFailedError).
  *
  * Soroban RPC backpressure is tolerated: if submitSorobanTx throws with a
  * txHash attached (deadline reached but tx may still land), we proceed to
@@ -584,91 +597,7 @@ export async function purchaseCardOWS(
   const client = new Cards402Client({ apiKey: opts.apiKey, baseUrl: opts.baseUrl });
   const paymentAsset = opts.paymentAsset ?? 'usdc';
 
-  let orderId: string;
-  let payment: PaymentInstructions | undefined;
-  let skipPayment = false;
-
-  if (opts.resume) {
-    let priorTxHash: string | undefined;
-    let priorPhase: 'unpaid' | 'paid' | undefined;
-    if (typeof opts.resume === 'string') {
-      orderId = opts.resume;
-    } else {
-      orderId = opts.resume.orderId;
-      payment = opts.resume.payment;
-      priorTxHash = opts.resume.txHash;
-      priorPhase = opts.resume.phase;
-    }
-    // Check where the order is — if the payment already landed (or is
-    // landing), we can skip straight to waitForCard.
-    const status = await client.getOrder(orderId);
-    if (status.phase === 'ready' && status.card) {
-      return { ...status.card, order_id: orderId };
-    }
-    if (
-      status.phase === 'failed' ||
-      status.phase === 'refunded' ||
-      status.phase === 'rejected' ||
-      status.phase === 'expired'
-    ) {
-      throw new OrderFailedError(orderId, status.error ?? status.phase, status.refund);
-    }
-    if (status.phase !== 'awaiting_payment') {
-      // processing / awaiting_approval — backend is working, just wait.
-      skipPayment = true;
-    } else if (payment) {
-      // Caller handed in a fresh payment object — resubmit.
-      // skipPayment stays false; fall through.
-    } else if (priorTxHash && priorPhase === 'unpaid') {
-      // F1-resume fix: we have a captured tx hash from a prior
-      // ResumableError where the client never saw the tx land. Check
-      // Horizon ONE MORE TIME to see if it's materialized since the
-      // error fired — Soroban RPCs occasionally report NOT_FOUND
-      // briefly past the 120s inclusion window before the tx shows
-      // up. If Horizon still doesn't know about it, call it dropped
-      // and rebuild the payment from the order's persisted
-      // instructions (the backend returns `payment` on the order
-      // response for pending_payment orders) so we can resubmit
-      // instead of defaulting to a 5-minute waitForCard hang.
-      const landed = await checkSorobanTxLanded(priorTxHash);
-      if (landed === 'landed') {
-        // Tx is on the ledger — backend will see the Soroban event
-        // any second. Wait.
-        skipPayment = true;
-      } else if (landed === 'dropped' && status.payment) {
-        // Dropped pre-apply. Rebuild payment from the backend's
-        // view of the order (which includes the original Soroban
-        // contract invocation parameters) and re-submit.
-        payment = status.payment;
-        // skipPayment stays false — fall through to the submit path.
-      } else {
-        // Still pending, or we couldn't tell. Be conservative and
-        // wait — resubmitting a tx that's actually still in the
-        // mempool would double-pay if both eventually land.
-        skipPayment = true;
-      }
-    } else {
-      // No prior tx context (either bare-string resume, or the
-      // saved state had no txHash). Conservative wait.
-      skipPayment = true;
-    }
-  } else {
-    const order = await client.createOrder({ amount_usdc: opts.amountUsdc });
-    orderId = order.order_id;
-    payment = order.payment;
-  }
-
-  if (!skipPayment) {
-    if (!payment) {
-      // Unreachable: the resume branch sets skipPayment when payment is
-      // missing, and the create branch always sets payment.
-      throw new ResumableError(
-        orderId,
-        'internal: payment instructions missing for an unpaid order',
-        'unpaid',
-      );
-    }
-
+  return completePurchase(client, opts, async (payment, orderId, priorTxHash) => {
     // USDC payments need a trustline on the wallet's Stellar account. If the
     // agent is paying in USDC and never added one, add it now so the
     // purchase doesn't silently fail on the payment step.
@@ -699,22 +628,136 @@ export async function purchaseCardOWS(
           orderId,
           `failed to ensure USDC trustline: ${err instanceof Error ? err.message : String(err)}. The wallet needs at least 2 XLM (1 for the account reserve, 1 for the trustline)`,
           'unpaid',
-          undefined,
+          priorTxHash,
           err,
         );
       }
     }
 
-    try {
-      await payViaContractOWS({
-        walletName: opts.walletName,
-        payment,
-        paymentAsset,
-        passphrase: opts.passphrase,
-        vaultPath: opts.vaultPath,
+    return payViaContractOWS({
+      walletName: opts.walletName,
+      payment,
+      paymentAsset,
+      passphrase: opts.passphrase,
+      vaultPath: opts.vaultPath,
+      networkPassphrase: opts.networkPassphrase,
+    });
+  });
+}
+
+/**
+ * Create or resume an order, pay it with `pay`, and wait for the card. Shared
+ * by purchaseCardOWS and purchaseCard so both report failures the same way.
+ */
+export async function completePurchase(
+  client: Cards402Client,
+  opts: Pick<
+    PurchaseCardOwsOpts,
+    'amountUsdc' | 'networkPassphrase' | 'resume' | 'waitForCardOpts'
+  >,
+  pay: (payment: PaymentInstructions, orderId: string, priorTxHash?: string) => Promise<string>,
+  { wrapUnsent = true }: { wrapUnsent?: boolean } = {},
+): Promise<CardDetails & { order_id: string }> {
+  let orderId: string;
+  let payment: PaymentInstructions | undefined;
+  let skipPayment = false;
+  let txHash: string | undefined;
+  let phase: 'unpaid' | 'paid' = 'unpaid';
+
+  if (opts.resume) {
+    let priorPhase: 'unpaid' | 'paid' | undefined;
+    if (typeof opts.resume === 'string') {
+      orderId = opts.resume;
+    } else {
+      orderId = opts.resume.orderId;
+      payment = opts.resume.payment;
+      txHash = opts.resume.txHash;
+      priorPhase = opts.resume.phase;
+    }
+    // Without a phase we can't rule out a payment, so assume one was made.
+    phase = priorPhase ?? 'paid';
+    // Check where the order is — if the payment already landed (or is
+    // landing), we can skip straight to waitForCard.
+    const status = await client.getOrder(orderId).catch((err: unknown) => {
+      throw new ResumableError(orderId, errorMessage(err), phase, txHash, err);
+    });
+    if (status.phase === 'ready' && status.card) {
+      return { ...status.card, order_id: orderId };
+    }
+    if (
+      status.phase === 'failed' ||
+      status.phase === 'refunded' ||
+      status.phase === 'rejected' ||
+      status.phase === 'expired'
+    ) {
+      throw new OrderFailedError(orderId, status.error ?? status.phase, status.refund);
+    }
+    if (status.phase !== 'awaiting_payment') {
+      // processing / awaiting_approval — backend is working, just wait.
+      skipPayment = true;
+    } else if (priorPhase === 'paid') {
+      // Already paid; the backend just hasn't credited it yet.
+      skipPayment = true;
+    } else if (payment && !txHash) {
+      // Caller handed in a fresh payment object — resubmit.
+      // skipPayment stays false; fall through.
+    } else if (txHash && (payment || priorPhase === 'unpaid')) {
+      // F1-resume fix: we have a captured tx hash from a prior
+      // ResumableError where the client never saw the tx land. Check
+      // Horizon ONE MORE TIME to see if it's materialized since the
+      // error fired — Soroban RPCs occasionally report NOT_FOUND
+      // briefly past the 120s inclusion window before the tx shows
+      // up. If Horizon still doesn't know about it, call it dropped
+      // and rebuild the payment from the order's persisted
+      // instructions (the backend returns `payment` on the order
+      // response for pending_payment orders) so we can resubmit
+      // instead of defaulting to a 5-minute waitForCard hang.
+      const landed = await checkSorobanTxLanded(txHash, {
         networkPassphrase: opts.networkPassphrase,
       });
+      payment ??= status.payment;
+      if (landed === 'landed') {
+        // Tx is on the ledger — backend will see the Soroban event
+        // any second. Wait.
+        skipPayment = true;
+      } else if (landed === 'dropped' && payment) {
+        // Dropped pre-apply. Re-submit, using the backend's view of the
+        // order (which includes the original Soroban contract invocation
+        // parameters) unless the caller supplied the payment.
+        // skipPayment stays false — fall through to the submit path.
+      } else {
+        // Still pending, or we couldn't tell. Be conservative and
+        // wait — resubmitting a tx that's actually still in the
+        // mempool would double-pay if both eventually land.
+        skipPayment = true;
+      }
+    } else {
+      // No prior tx context (either bare-string resume, or the
+      // saved state had no txHash). Conservative wait.
+      skipPayment = true;
+    }
+  } else {
+    const order = await client.createOrder({ amount_usdc: opts.amountUsdc });
+    orderId = order.order_id;
+    payment = order.payment;
+  }
+
+  if (!skipPayment) {
+    if (!payment) {
+      // Unreachable: the resume branch sets skipPayment when payment is
+      // missing, and the create branch always sets payment.
+      throw new ResumableError(
+        orderId,
+        'internal: payment instructions missing for an unpaid order',
+        'unpaid',
+      );
+    }
+
+    try {
+      txHash = await pay(payment, orderId, txHash);
+      phase = 'paid';
     } catch (err) {
+      if (err instanceof ResumableError) throw err;
       // submitSorobanTx attaches `txHash` to its error when the envelope
       // has been accepted onto the network but we gave up waiting for
       // finalization. The DISPOSITION of that hash matters:
@@ -735,18 +778,16 @@ export async function purchaseCardOWS(
       //
       //   - no txHash        → submit never reached a known hash (pre-
       //                        simulation failure, trustline add error,
-      //                        etc.). Resumable as 'unpaid'.
-      const errWithHash = err as Error & { txHash?: string; dropped?: boolean };
-      const hasHash = typeof errWithHash.txHash === 'string';
-      const dropped = errWithHash.dropped === true;
+      //                        etc.) or the tx failed on-chain.
+      //                        Resumable as 'unpaid'.
+      const submitErr = err as SubmitError;
+      const hasHash = typeof submitErr.txHash === 'string';
+      const dropped = submitErr.dropped === true;
+      phase = 'unpaid';
+      txHash = submitErr.txHash ?? submitErr.failedTxHash ?? txHash;
       if (!hasHash || dropped) {
-        throw new ResumableError(
-          orderId,
-          err instanceof Error ? err.message : String(err),
-          'unpaid',
-          errWithHash.txHash,
-          err,
-        );
+        if (!txHash && !wrapUnsent) throw err;
+        throw new ResumableError(orderId, errorMessage(err), 'unpaid', txHash, err);
       }
       // hasHash && !dropped — envelope may still land. Fall through.
     }
@@ -757,19 +798,16 @@ export async function purchaseCardOWS(
     return { ...card, order_id: orderId };
   } catch (err) {
     // OrderFailedError is terminal — propagate unchanged so the CLI
-    // surfaces the real reason instead of a misleading resume hint.
-    if (err instanceof OrderFailedError) throw err;
-    // Auth / budget / validation errors from the client are also terminal.
-    if (err instanceof Cards402Error && err.code !== 'wait_timeout') throw err;
-    // Everything else (network blip, SSE disconnect, wait_timeout) — wrap
-    // as resumable. The order is paid at this point; resuming will just
-    // re-attach to the stream.
-    throw new ResumableError(
-      orderId,
-      err instanceof Error ? err.message : String(err),
-      'paid',
-      undefined,
-      err,
-    );
+    // surfaces the real reason instead of a misleading resume hint. The
+    // client also uses it for a 404 on the stream, which settles nothing.
+    if (
+      err instanceof OrderFailedError &&
+      (err.raw as { reason?: string }).reason !== 'order_not_found'
+    ) {
+      throw err;
+    }
+    // Everything else, whatever its status — the order may be paid, so wrap
+    // as resumable. Resuming will just re-attach to the stream.
+    throw new ResumableError(orderId, errorMessage(err), phase, txHash, err);
   }
 }

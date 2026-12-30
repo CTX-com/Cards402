@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { mppCharge, type MppChargeOpts } from '../mpp';
+import { MppRedeemError } from '../errors';
 
 type Body = Record<string, unknown>;
 
@@ -301,6 +302,85 @@ describe('mppCharge — errors', () => {
     await expect(mppCharge({ walletName: 'w' } as MppChargeOpts)).rejects.toThrow(
       /either `url`, or both/,
     );
+  });
+});
+
+describe('mppCharge — interrupted after payment', () => {
+  const url = 'https://x/v1/cards/visa/10.00';
+  const challenge = () => ({ status: 402, body: mockChallengeBody() });
+  const accepted = () => ({
+    status: 202,
+    body: { receipt_id: 'r', order_id: 'o', poll_url: '/v1/mpp/receipts/r' },
+  });
+  const networkDown = () => {
+    throw new TypeError('fetch failed');
+  };
+  const charge = (steps: Parameters<typeof buildFetchStub>[0], pay: () => Promise<string>) =>
+    mppCharge({
+      url,
+      walletName: 'w',
+      _deps: {
+        fetch: buildFetchStub(steps).fetch,
+        payViaContractOWS: pay as never,
+        sleep: async () => {},
+      },
+    }).then(
+      () => expect.fail('expected a failure'),
+      (e: unknown) => e as Error,
+    );
+
+  const failures = [429, 500, 503, 401, 502].map(
+    (status) => [String(status), () => ({ status, body: { error: 'nope' } })] as const,
+  );
+  const interruptions = [...failures, ['network error', networkDown] as const];
+
+  it.each(interruptions)('redeem hitting %s carries what is needed to redeem', async (_n, step) => {
+    const err = await charge([challenge, step], async () => 'tx-1');
+    expect(err).toBeInstanceOf(MppRedeemError);
+    expect(err).toMatchObject({
+      url,
+      challengeId: 'mpp_c_test123',
+      txHash: 'tx-1',
+      receiptUrl: undefined,
+    });
+    for (const part of [url, 'mpp_c_test123', 'tx-1', 'do not pay again']) {
+      expect(err.message).toContain(part);
+    }
+  });
+
+  it.each(interruptions)('polling hitting %s also carries the receipt url', async (_n, step) => {
+    const err = await charge([challenge, accepted, step], async () => 'tx-1');
+    expect(err).toBeInstanceOf(MppRedeemError);
+    expect(err).toMatchObject({
+      challengeId: 'mpp_c_test123',
+      txHash: 'tx-1',
+      receiptUrl: 'https://x/v1/mpp/receipts/r',
+    });
+  });
+
+  it('an ambiguous submit keeps the hash', async () => {
+    const err = await charge([challenge], async () => {
+      throw Object.assign(new Error('did not finalize'), { txHash: 'tx-maybe' });
+    });
+    expect(err).toBeInstanceOf(MppRedeemError);
+    expect(err).toMatchObject({ challengeId: 'mpp_c_test123', txHash: 'tx-maybe' });
+  });
+
+  it('leaves an error from before the payment was sent alone', async () => {
+    const simulation = new Error('simulation failed');
+    expect(await charge([challenge], () => Promise.reject(simulation))).toBe(simulation);
+  });
+
+  it('leaves a final failure reported by the server alone', async () => {
+    const failed = () => ({ status: 502, body: { state: 'failed', message: 'refunding' } });
+    for (const steps of [
+      [challenge, failed],
+      [challenge, accepted, failed],
+    ]) {
+      const err = await charge(steps, async () => 'tx-1');
+      expect(err).not.toBeInstanceOf(MppRedeemError);
+      expect(err.message).toContain('refunding');
+    }
   });
 });
 
