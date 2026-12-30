@@ -308,6 +308,8 @@ export interface components {
              * @description Machine-readable error code
              * @example invalid_amount
              * @example rate_limit_exceeded
+             * @example too_many_failed_auth_attempts
+             * @example too_many_requests
              * @example service_temporarily_unavailable
              */
             error: string;
@@ -397,7 +399,16 @@ export interface components {
                 "application/json": components["schemas"]["ErrorResponse"];
             };
         };
-        /** @description Too many requests */
+        /**
+         * @description Too many requests. The `error` code says which limit was hit:
+         *     - `rate_limit_exceeded`: this API key's own limit, 60 orders per
+         *       hour or 600 polls per minute.
+         *     - `too_many_failed_auth_attempts`: 60 requests with a missing or
+         *       wrong API key from this IP within 15 minutes. Every key on the
+         *       IP is refused until the seconds in `Retry-After` have passed.
+         *     - `too_many_requests`: a per-IP limit on an endpoint that needs
+         *       no API key, such as claiming an agent or an MPP challenge.
+         */
         RateLimited: {
             headers: {
                 [name: string]: unknown;

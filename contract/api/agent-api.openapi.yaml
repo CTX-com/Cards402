@@ -540,7 +540,12 @@ components:
         error:
           type: string
           description: Machine-readable error code
-          examples: [invalid_amount, rate_limit_exceeded, service_temporarily_unavailable]
+          examples:
+            - invalid_amount
+            - rate_limit_exceeded
+            - too_many_failed_auth_attempts
+            - too_many_requests
+            - service_temporarily_unavailable
         message:
           type: string
           description: Human-readable explanation
@@ -630,7 +635,15 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     RateLimited:
-      description: Too many requests
+      description: |
+        Too many requests. The `error` code says which limit was hit:
+        - `rate_limit_exceeded`: this API key's own limit, 60 orders per
+          hour or 600 polls per minute.
+        - `too_many_failed_auth_attempts`: 60 requests with a missing or
+          wrong API key from this IP within 15 minutes. Every key on the
+          IP is refused until the seconds in `Retry-After` have passed.
+        - `too_many_requests`: a per-IP limit on an endpoint that needs
+          no API key, such as claiming an agent or an MPP challenge.
       content:
         application/json:
           schema:
