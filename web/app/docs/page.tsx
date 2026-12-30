@@ -1295,7 +1295,7 @@ try {
     // err.orderId — order may still complete; poll again later
   } else if (err instanceof ResumableError) {
     // from purchaseCardOWS: do not buy again; pass orderId, txHash, phase,
-    // txExpiresAt and mayBePaid back as resume, or run cards402 purchase --resume <id>
+    // txExpiresAt and mayBePaid back as resume
   } else if (err instanceof AuthError) {
     // key is missing or revoked
   } else {
