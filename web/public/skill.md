@@ -164,9 +164,8 @@ relevant ones for agent logic:
 - `order_not_found` (404) — the order ID is wrong or belongs to another key.
 - `xlm_price_unavailable` (503) — the XLM price feed is down momentarily.
   Retry in a few seconds, or pass `--asset usdc` to settle in USDC instead.
-- `service_temporarily_unavailable` (503) — the platform circuit breaker
-  has tripped after repeated failures. Do not retry immediately; wait a few
-  minutes and try again.
+- `service_temporarily_unavailable` (503) — new orders are paused. Do not
+  retry immediately; wait a few minutes and try again.
 
 If an order fails before the card is issued, the USDC/XLM you paid is
 automatically refunded to your sender address within 24 hours. You don't

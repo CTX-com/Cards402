@@ -240,7 +240,9 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 | 403  | `spend_limit_exceeded`            | Would exceed the key's spend limit                |
 | 404  | `order_not_found`                 | Order doesn't exist or belongs to another key     |
 | 429  | `rate_limit_exceeded`             | 60 orders/hour or 600 polls/min exceeded          |
-| 503  | `service_temporarily_unavailable` | System frozen after repeated failures             |
+| 429  | `too_many_failed_auth_attempts`   | 60 missing or wrong keys from this IP in 15 min   |
+| 429  | `too_many_requests`               | Another endpoint's own request limit exceeded     |
+| 503  | `service_temporarily_unavailable` | New orders are paused                             |
 
 ### After you have paid
 

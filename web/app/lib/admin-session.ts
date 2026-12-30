@@ -100,3 +100,10 @@ export function getBackendBaseUrl(): string {
   }
   return url.replace(/\/$/, '');
 }
+
+/** Headers for a backend call made on behalf of `incoming`, so its per-IP limits see the real client. */
+export function forwardedHeaders(incoming: Headers): Record<string, string> {
+  // Only the last hop was written by our reverse proxy; earlier entries can be client-supplied.
+  const clientIp = incoming.get('x-forwarded-for')?.split(',').pop()?.trim();
+  return { 'X-Forwarded-Proto': 'https', ...(clientIp ? { 'X-Forwarded-For': clientIp } : {}) };
+}

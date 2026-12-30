@@ -14,7 +14,7 @@
 const { Router } = require('express');
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const db = require('../db');
 const { sendLoginCode } = require('../lib/email');
 const { isPlatformOwner } = require('../lib/platform');
@@ -49,7 +49,6 @@ const VERIFY_FAILED_ATTEMPT_LIMIT = 5;
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) =>
@@ -62,7 +61,6 @@ const loginLimiter = rateLimit({
 const verifyLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
   limit: 20,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) =>
