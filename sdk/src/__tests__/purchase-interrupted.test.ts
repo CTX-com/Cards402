@@ -1068,8 +1068,21 @@ describe('the MCP purchase tool', () => {
     stubApi({ order: json(200, { phase: 'ready', card: CARD }) });
     expect((await check()).text).toContain(CARD.number);
     expect(loadSavedOrder(ORDER_ID)).toBeNull();
-    stubApi({ order: json(200, { phase: 'expired', note }) });
-    expect((await check()).text).toContain(note);
+  });
+
+  it('check_order does not repeat that no funds were taken when there is no saved record', async () => {
+    const old =
+      'The payment window expired before the order could be fulfilled. No funds were taken.';
+    for (const order of [
+      { phase: 'expired', note: 'Payment window expired. No funds were taken.' },
+      { phase: 'failed', error: old },
+    ]) {
+      stubApi({ order: json(200, order) });
+      const { text } = await check();
+      expect(text).not.toContain('No funds were taken');
+      expect(text.includes('No payment was credited')).toBe(order.phase === 'expired');
+      expect(text).toContain('contact support@cards402.com with the order id and transaction hash');
+    }
   });
 
   it('check_order says how to finish an order that took no payment', async () => {
@@ -1081,7 +1094,7 @@ describe('the MCP purchase tool', () => {
     expect(text).toContain('No payment was taken');
     expect(text).toContain(`npx cards402 purchase --resume ${ORDER_ID}`);
     stubApi({ order: json(200, { phase: 'expired', note: 'over' }) });
-    expect((await check()).text).toContain('Note: over');
+    expect((await check()).text).toContain('No payment was credited');
     expect(loadSavedOrder(ORDER_ID)).toBeNull();
   });
 

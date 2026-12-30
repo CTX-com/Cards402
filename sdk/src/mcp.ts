@@ -597,7 +597,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       }
       if (order.error) {
         lines.push('');
-        lines.push(`Error: ${order.error}`);
+        // Older backends, and the orders they saved, claim this without knowing it.
+        const error = order.error.replace(
+          'No funds were taken.',
+          'If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
+        );
+        lines.push(`Error: ${error}`);
       }
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);
@@ -607,6 +612,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
         lines.push(`Note: ${expiredNote(saved)}`);
       } else if (order.phase === 'awaiting_payment' && saved?.mayBePaid === false) {
         lines.push(`Note: No payment was taken for this order. ${resumeCommand(order_id)}`);
+      } else if (order.phase === 'expired') {
+        // Not order.note: older backends say there that no funds were taken.
+        lines.push(
+          'Note: Payment window expired. No payment was credited. If you sent one, contact support@cards402.com with the order id and transaction hash.',
+        );
       } else if (order.note) {
         lines.push(`Note: ${order.note}`);
       }

@@ -675,7 +675,7 @@ export async function completePurchase(
     });
     if (outcome !== 'pending') settle(outcome === 'landed');
   };
-  // The backend's "no funds were taken" only means that it credited none.
+  // The backend only knows that it credited no payment, not that none was taken.
   const expired = async () => {
     await askLedger();
     return mayBePaid
