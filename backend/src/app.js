@@ -222,7 +222,6 @@ app.use(
 const adminLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 100,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) => res.status(429).json({ error: 'too_many_requests' }),
@@ -261,7 +260,6 @@ app.get('/api/version', versionLimiter, (_req, res) => {
 const claimLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 10,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) =>
@@ -465,7 +463,6 @@ app.post('/v1/agent/claim', claimLimiter, (req, res) => {
 const statusLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 180,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) => res.status(429).json({ error: 'too_many_requests' }),
@@ -667,7 +664,6 @@ const authFailureLimiter = rateLimit({
   // The kernel of the fix: only count responses that didn't succeed.
   // Legit agents polling /v1/orders/:id at 10/s never touch this budget.
   skipSuccessfulRequests: true,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_req, res) =>
@@ -732,8 +728,7 @@ app.get('/v1/policy/check', orderPollLimiter, (req, res) => {
 const agentStatusLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 60,
-  keyGenerator: (/** @type {any} */ req) =>
-    /** @type {any} */ (req).apiKey?.id || ipKeyGenerator(req),
+  keyGenerator: (req) => req.apiKey?.id || ipKeyGenerator(req.ip),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_, res) => res.status(429).json({ error: 'too_many_requests' }),

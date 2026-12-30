@@ -12,7 +12,7 @@
 // bounded-wait fulfillment handoff.
 
 const { Router } = require('express');
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const { event: bizEvent } = require('../lib/logger');
 const { openCard } = require('../lib/card-vault');
 const { usdToXlm } = require('../payments/xlm-price');
@@ -28,7 +28,6 @@ const { waitForDelivery } = require('./wait-for-delivery');
 const challengeLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: parseInt(process.env.MPP_CHALLENGE_RATE_LIMIT || '30', 10),
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_req, res) =>

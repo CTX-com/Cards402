@@ -2,7 +2,7 @@
 // Accepts { email } and forwards to the cards402 backend. Does not touch cookies.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { getBackendBaseUrl } from '@/app/lib/admin-session';
+import { forwardedHeaders, getBackendBaseUrl } from '@/app/lib/admin-session';
 
 export const runtime = 'nodejs';
 
@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
       // The backend enforces HTTPS via x-forwarded-proto; our upstream
       // fetch is plain HTTP (localhost:4000), so set it explicitly so
       // the backend sees the request as originating over TLS.
-      'X-Forwarded-Proto': 'https',
+      ...forwardedHeaders(req.headers),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),

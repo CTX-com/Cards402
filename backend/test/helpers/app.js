@@ -12,6 +12,13 @@ const db = require('../../src/db');
 
 const request = supertest(appModule);
 
+let clientCount = 0;
+
+/** Like `request`, but from a client IP no other caller has used, so per-IP limits start fresh. */
+function newClient() {
+  return supertest.agent(appModule).set('X-Forwarded-For', `198.18.0.${++clientCount}`);
+}
+
 /**
  * Create a test API key and return both the raw key (for use in headers)
  * and the record ID.
@@ -139,4 +146,4 @@ function resetDb() {
   db.prepare(`DELETE FROM system_state WHERE key = 'ctx_access_token'`).run();
 }
 
-module.exports = { request, db, createTestKey, createTestSession, seedOrder, resetDb };
+module.exports = { request, newClient, db, createTestKey, createTestSession, seedOrder, resetDb };
