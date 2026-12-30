@@ -158,7 +158,8 @@ function keyFingerprint(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
 }
 
-function saveOrder(state: LastOrderState): void {
+/** Returns whether the order was saved. */
+function saveOrder(state: LastOrderState): boolean {
   try {
     const p = orderFile(state.orderId);
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
@@ -189,6 +190,7 @@ function saveOrder(state: LastOrderState): void {
     } catch {
       /* non-fatal */
     }
+    return true;
   } catch {
     process.stderr.write(
       `⚠ Could not save order ${state.orderId} to ${process.env.CARDS402_CONFIG_DIR || '~/.cards402'}.\n` +
@@ -202,6 +204,7 @@ function saveOrder(state: LastOrderState): void {
         throw new Error('the payment could not be recorded, so it was not sent');
       }
     }
+    return false;
   }
 }
 
@@ -347,6 +350,8 @@ export async function purchaseAndSave(
     throw new Error('the request was cancelled before an order was created, so nothing was bought');
   }
   let knownHash = typeof opts.resume === 'object' ? opts.resume.txHash : undefined;
+  /** Whether the order had a record when this process last read or saved it. */
+  let recorded = typeof opts.resume === 'object';
   const save = (from: PurchaseProgress | ResumableError) => {
     const { orderId, phase, txHash, txExpiresAt, mayBePaid } = from;
     const { walletName, vaultPath } = opts;
@@ -355,7 +360,7 @@ export async function purchaseAndSave(
       ? (loadSavedOrder(orderId) ?? {})
       : { apiUrl: opts.baseUrl, keyFingerprint: keyFingerprint(opts.apiKey) };
     const payment = { orderId, phase, txHash, txExpiresAt, mayBePaid, asset };
-    saveOrder({ ...payment, walletName, vaultPath, apiUrl, keyFingerprint: key });
+    recorded = saveOrder({ ...payment, walletName, vaultPath, apiUrl, keyFingerprint: key });
     knownHash = txHash;
   };
   const clear = (orderId: string) => {
@@ -366,19 +371,24 @@ export async function purchaseAndSave(
     const saved = loadSavedOrder(orderId);
     return saved?.txHash && saved.txHash !== knownHash ? saved : undefined;
   };
+  /** Like otherPayment, but also when another process has finished the order. */
+  const takenOver = (orderId: string): LastOrderState | undefined => {
+    const saved = loadSavedOrder(orderId);
+    const finished = recorded && (!saved || saved.expired);
+    return otherPayment(orderId) ?? (finished ? (saved ?? { orderId }) : undefined);
+  };
+  const takenOverError = ({ orderId, txHash, txExpiresAt }: LastOrderState, cause?: unknown) => {
+    const reason = 'another process is already paying it';
+    return new ResumableError(orderId, reason, 'unpaid', txHash, cause, { txExpiresAt });
+  };
   try {
     const card = await purchaseCardOWS({
       ...opts,
       paymentAsset: asset ?? undefined,
       onProgress: (progress) => {
         const { orderId, txHash, txExpiresAt } = progress;
-        const other = otherPayment(orderId);
-        if (other) {
-          const reason = 'another process is already paying it';
-          throw new ResumableError(orderId, reason, 'unpaid', other.txHash, undefined, {
-            txExpiresAt: other.txExpiresAt,
-          });
-        }
+        const other = takenOver(orderId);
+        if (other) throw takenOverError(other);
         if (signal?.aborted) {
           const reason = 'the request was cancelled before a payment was sent';
           throw new ResumableError(orderId, reason, 'unpaid', undefined, undefined, {
@@ -396,7 +406,7 @@ export async function purchaseAndSave(
           );
         }
         save(progress);
-        if (!opts.resume && !txHash) {
+        if (recorded && !opts.resume && !txHash) {
           process.stderr.write(
             `→ Order ${orderId} created. If this is interrupted, run: cards402 purchase --resume ${orderId}\n`,
           );
@@ -418,9 +428,16 @@ export async function purchaseAndSave(
         if (!otherPayment(err.orderId)) clear(err.orderId);
       }
     }
-    // A bare id that only waited taught us nothing worth saving.
-    const learned = typeof opts.resume !== 'string' || !(err as ResumableError).mayBePaid;
-    if (err instanceof ResumableError && learned && !otherPayment(err.orderId)) save(err);
+    if (err instanceof ResumableError) {
+      const other = takenOver(err.orderId);
+      if (other) {
+        // An error about this process's own payment still holds.
+        if (err.mayBePaid && (!other.txHash || other.txHash === err.txHash)) throw err;
+        throw takenOverError(other, err.cause ?? err);
+      }
+      // A bare id that only waited taught us nothing worth saving.
+      if (typeof opts.resume !== 'string' || !err.mayBePaid) save(err);
+    }
     throw err;
   }
 }

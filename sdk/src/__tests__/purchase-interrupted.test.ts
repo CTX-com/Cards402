@@ -44,7 +44,12 @@ import { buildContractPaymentTx, submitSorobanTx } from '../soroban';
 import { Cards402Client } from '../client';
 import { AuthError, OrderFailedError, ResumableError } from '../errors';
 import { saveCards402Config } from '../config';
-import { loadLastOrder, loadSavedOrder, purchaseCommand } from '../commands/purchase';
+import {
+  loadLastOrder,
+  loadSavedOrder,
+  purchaseAndSave,
+  purchaseCommand,
+} from '../commands/purchase';
 
 const ORDER_ID = 'order-1';
 const PAYMENT = {
@@ -1183,6 +1188,7 @@ describe('CLI saved state', () => {
     expect(await purchaseCommand(buy)).toBe(0);
     expect(submitSorobanTx).toHaveBeenCalledTimes(1);
     expect(errors()).toContain(`Could not save order ${ORDER_ID}`);
+    expect(errors()).not.toContain('--resume');
   });
 
   it('flushes each saved order to the disk before the rename', async () => {
@@ -1195,6 +1201,100 @@ describe('CLI saved state', () => {
     stubApi({ stream: ready });
     expect(await withBuiltin('fs', stubs, () => purchaseCommand(buy))).toBe(0);
     expect(steps).toEqual(['fsync', 'rename', 'fsync', 'rename']);
+  });
+
+  /** Run `other` while the payment of the next purchase or resume is being built. */
+  const whileBuilding = async (other: () => unknown) => {
+    const { tx, server } = await buildContractPaymentTx({} as never);
+    vi.mocked(buildContractPaymentTx).mockImplementationOnce(async () => {
+      await other();
+      return { tx, server };
+    });
+  };
+  const orderPath = () => path.join(tmpDir, `order-${ORDER_ID}.json`);
+  const resume = ['--resume', ORDER_ID];
+
+  it.each([
+    ['a purchase', buy],
+    ['a resume', resume],
+  ])('%s does not pay after another resume has finished the order', async (_n, argv) => {
+    if (argv === resume)
+      save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset: 'xlm' });
+    stubApi({ order: awaitingPayment, stream: ready });
+    await whileBuilding(async () => {
+      expect(await purchaseCommand(resume)).toBe(0);
+      expect(saved()).toBeNull();
+    });
+    expect(await purchaseCommand(argv)).toBe(1);
+    expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+    expect(errors()).toContain('another process is already paying it');
+    expect(errors()).not.toContain('No payment was taken');
+    expect(saved()).toBeNull();
+  });
+
+  it('does not pay once the record says that the order expired', async () => {
+    stubApi({ order: awaitingPayment, stream: ready });
+    await whileBuilding(() => {
+      const state = JSON.parse(fs.readFileSync(orderPath(), 'utf8')) as object;
+      fs.writeFileSync(orderPath(), JSON.stringify({ ...state, expired: true }));
+    });
+    expect(await purchaseCommand(buy)).toBe(1);
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+    expect(saved()).toMatchObject({ expired: true });
+  });
+
+  it('does not pay when the record it resumed is gone before its first save', async () => {
+    save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset: 'xlm' });
+    stubApi({
+      order: () => {
+        fs.rmSync(lastOrder(), { force: true });
+        return awaitingPayment();
+      },
+      stream: ready,
+    });
+    expect(await purchaseCommand(resume)).toBe(1);
+    expect(errors()).toContain('another process is already paying it');
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+  });
+
+  const theirs = { orderId: ORDER_ID, txHash: 'tx-other', txExpiresAt: NEW_EXPIRES };
+  const saveTheirs = () =>
+    fs.writeFileSync(orderPath(), JSON.stringify({ ...theirs, phase: 'unpaid', mayBePaid: true }));
+  const attempt = (resumed?: PurchaseCardOwsOpts['resume']) =>
+    failure(purchaseAndSave({ ...common, walletName: 'w', resume: resumed }, 'xlm'));
+
+  it('reports the payment that another process sent after a drop', async () => {
+    const known = { orderId: ORDER_ID, phase: 'unpaid' as const, txHash: 'tx-1' };
+    let waited = false;
+    stubApi({
+      order: awaitingPayment,
+      stream: () => {
+        waited = true;
+        saveTheirs();
+        return json(401, {})();
+      },
+      horizon: () => (waited ? text(404, '')() : networkDown()),
+    });
+    const err = await attempt({ ...known, txExpiresAt: EXPIRES });
+    expect(err).toBeInstanceOf(ResumableError);
+    expect(err).toMatchObject({ ...theirs, mayBePaid: true, cause: expect.any(AuthError) });
+    expect(err.message).not.toContain('No payment was taken');
+    expect(saved()).toMatchObject(theirs);
+  });
+
+  it('reports the payment of another process when its own simulation fails', async () => {
+    vi.mocked(buildContractPaymentTx).mockImplementationOnce(async () => {
+      saveTheirs();
+      throw new Error('simulation failed');
+    });
+    stubApi();
+    const err = await attempt();
+    expect(err).toBeInstanceOf(ResumableError);
+    expect(err).toMatchObject({ ...theirs, mayBePaid: true });
+    expect(err.message).toContain('tx-other');
+    expect(err.message).not.toContain('No payment was taken');
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+    expect(saved()).toMatchObject(theirs);
   });
 
   it('keeps the payment that another process saved when the order fails', async () => {
@@ -1392,6 +1492,21 @@ describe('the MCP purchase tool', () => {
     expect(vi.mocked(process.stderr.write).mock.calls.join('')).toContain(
       `Could not save order ${ORDER_ID}`,
     );
+  });
+
+  it('does not pay after check_order has found the order finished', async () => {
+    const { tx, server } = await buildContractPaymentTx({} as never);
+    vi.mocked(buildContractPaymentTx).mockImplementationOnce(async () => {
+      expect((await check()).text).toContain(CARD.number);
+      expect(loadSavedOrder(ORDER_ID)).toBeNull();
+      return { tx, server };
+    });
+    stubApi({ order: json(200, { phase: 'ready', card: CARD }), stream: ready });
+    const { isError, text } = await buy();
+    expect(isError).toBe(true);
+    expect(text).toContain('another process is already paying it');
+    expect(text).toContain('check_order');
+    expect(submitSorobanTx).not.toHaveBeenCalled();
   });
 
   it('creates no order once the client has cancelled', async () => {
