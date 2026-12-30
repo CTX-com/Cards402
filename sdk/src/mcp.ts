@@ -609,7 +609,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       if (txHash && ['failed', 'refunded', 'rejected'].includes(order.phase)) {
         lines.push(`Payment tx: ${txHash}`);
       }
-      const saved = await reviewSavedOrder(order_id, order.phase);
+      const saved = await reviewSavedOrder(order_id, order.phase, signal);
       if (saved?.expired) {
         lines.push(`Note: ${expiredNote(saved)}`);
       } else if (order.phase === 'awaiting_payment' && saved?.mayBePaid === false) {

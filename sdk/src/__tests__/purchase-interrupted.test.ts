@@ -1651,6 +1651,8 @@ describe('the MCP purchase tool', () => {
       await buy();
       expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
       stubApi({ order: json(200, { phase }) });
+      await check(AbortSignal.abort());
+      expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
       expect((await check()).text).toContain('tx-new');
       expect(loadSavedOrder(ORDER_ID)).toBeNull();
     },

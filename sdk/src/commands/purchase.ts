@@ -292,11 +292,13 @@ function txExpiry({ txExpiresAt, savedAt }: LastOrderState): number | undefined 
 
 /**
  * Bring a saved record up to date with the order's status: clear it once it has no more use, or
- * return it with what the status and the ledger say about its payment.
+ * return it with what the status and the ledger say about its payment. It is kept once `signal`
+ * aborts, as nobody receives the outcome.
  */
 export async function reviewSavedOrder(
   orderId: string,
   phase: OrderPhase,
+  signal?: AbortSignal,
 ): Promise<LastOrderState | null> {
   const saved = loadSavedOrder(orderId);
   if (!saved) return null;
@@ -318,7 +320,7 @@ export async function reviewSavedOrder(
   } else if (phase !== 'failed' && phase !== 'refunded' && phase !== 'rejected') {
     return saved;
   }
-  clearOrder(orderId);
+  if (!signal?.aborted) clearOrder(orderId);
   return null;
 }
 
