@@ -453,6 +453,18 @@ export async function purchaseAndSave(
   }
 }
 
+/** What to add to the resume command if nothing was sent because the wallet could not be used. */
+export function walletHint(err: ResumableError): string {
+  if (err.mayBePaid) return '';
+  for (let cause = err.cause; cause instanceof Error; cause = cause.cause) {
+    // The code of every error from the native wallet library, and of nothing else here.
+    if ((cause as { code?: string }).code === 'GenericFailure') {
+      return 'The wallet could not be opened or signed with. If its settings are wrong or missing, add --passphrase-env <ENVNAME> or --vault-path <path>.\n';
+    }
+  }
+  return '';
+}
+
 /** The MCP server's environment variables, with `file` for the ones that are not set. */
 function configFromEnv(
   file?: Cards402Config | null,
@@ -556,7 +568,8 @@ export async function purchaseCommand(argv: string[]): Promise<number> {
   const fromServer =
     serverKey && madeOrder({ api_key: serverKey }) ? configFromEnv(fits(fromFile)) : null;
   // If both have the order's key, the one that names its wallet also has the right passphrase.
-  const origin = fits(fromServer) ?? fits(fromFile) ?? fromServer ?? fromFile;
+  // If neither names it, it came from --wallet-name, which goes with the config file.
+  const origin = fits(fromServer) ?? fits(fromFile) ?? fromFile ?? fromServer;
   const config = origin
     ? {
         ...origin,
@@ -608,9 +621,8 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
   // F12: vault_path and passphrase_env both come from config first, then
   // CLI overrides. The passphrase value is read from process.env at call
   // time; only the env var NAME is ever stored in config.
-  const vaultPath = args.vaultPath ?? (saved?.keyFingerprint ? saved.vaultPath : config.vault_path);
-  const passphraseEnv =
-    args.passphraseEnv ?? (saved?.keyFingerprint ? saved.passphraseEnv : config.passphrase_env);
+  const vaultPath = args.vaultPath ?? saved?.vaultPath ?? config.vault_path;
+  const passphraseEnv = args.passphraseEnv ?? saved?.passphraseEnv ?? config.passphrase_env;
   const passphrase = passphraseEnv ? process.env[passphraseEnv] : undefined;
   if (passphraseEnv && !passphrase) {
     process.stderr.write(
@@ -713,7 +725,9 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
     const typed = err instanceof OrderFailedError || err instanceof ResumableError;
     process.stderr.write(typed ? `\nerror: ${msg}\n` : `error: purchase failed: ${msg}\n`);
     if (err instanceof ResumableError && loadSavedOrder(err.orderId)) {
-      process.stderr.write(`Resume with: cards402 purchase --resume ${err.orderId}\n`);
+      process.stderr.write(
+        `Resume with: cards402 purchase --resume ${err.orderId}\n${walletHint(err)}`,
+      );
     }
     const { status } = ((err as Error).cause ?? err) as { status?: number };
     if (saved && !origin && (status === 401 || status === 404)) {

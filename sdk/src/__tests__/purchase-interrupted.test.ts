@@ -28,7 +28,7 @@ vi.mock('@ctx.com/stellar-ows-core', async (importOriginal) => ({
       },
     ],
   })),
-  signTransaction: () => ({ signature: '00'.repeat(64) }),
+  signTransaction: vi.fn(() => ({ signature: '00'.repeat(64) })),
 }));
 vi.mock('../soroban', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -36,7 +36,7 @@ vi.mock('../soroban', async (importOriginal) => ({
   submitSorobanTx: vi.fn(),
 }));
 
-import { getWallet } from '@ctx.com/stellar-ows-core';
+import { getWallet, signTransaction } from '@ctx.com/stellar-ows-core';
 import { Horizon, Keypair } from '@stellar/stellar-sdk';
 import { purchaseCardOWS, type PurchaseCardOwsOpts } from '../ows';
 import { purchaseCard } from '../stellar';
@@ -138,6 +138,11 @@ const flows = [
   ],
 ] as const;
 
+/** Make the next `fn` call fail as the native wallet library does. */
+const walletFails = (fn: typeof getWallet | typeof signTransaction, message: string) =>
+  vi.mocked(fn as () => never).mockImplementationOnce(() => {
+    throw Object.assign(new Error(message), { code: 'GenericFailure' });
+  });
 /** The server and key of each API request so far. */
 const apiRequests = () => [
   ...new Set(
@@ -1208,6 +1213,39 @@ describe('CLI saved state', () => {
       expect(await purchaseCommand(['--resume', ORDER_ID, ...flags])).toBe(0);
     });
 
+    it.each([
+      ['w', []],
+      ['other', ['--wallet-name', 'other']],
+    ])('uses settings added to the config file after wallet %s failed', async (name, flags) => {
+      vi.stubEnv('CARDS402_API_KEY', 'test-key');
+      walletFails(signTransaction, 'decryption failed: aead::Error');
+      stubApi();
+      expect(await purchaseCommand([...buy, ...flags])).toBe(1);
+      expect(errors()).toContain(`Resume with: cards402 purchase --resume ${ORDER_ID}`);
+      expect(errors()).toMatch(/--passphrase-env .*--vault-path/);
+
+      vi.stubEnv('W_PASS', 'fake-passphrase');
+      configure({ passphrase_env: 'W_PASS', vault_path: '/new-vault' });
+      stubApi({ order: awaitingPayment, stream: ready });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      const [wallet, , , passphrase, , vault] = vi.mocked(signTransaction).mock.lastCall!;
+      expect([wallet, passphrase, vault]).toEqual([name, 'fake-passphrase', '/new-vault']);
+    });
+
+    it('says which flags to pass when the saved vault path is wrong', async () => {
+      await interrupt('--vault-path', '/wrong-vault');
+      expect(errors()).not.toContain('--vault-path');
+      configure({ vault_path: '/config-vault' });
+      walletFails(getWallet, "wallet not found: 'w'");
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(vi.mocked(getWallet).mock.lastCall![1]).toBe('/wrong-vault');
+      expect(errors()).toMatch(/--passphrase-env .*--vault-path/);
+
+      const flags = ['--vault-path', '/right-vault'];
+      expect(await purchaseCommand(['--resume', ORDER_ID, ...flags])).toBe(0);
+      expect(vi.mocked(getWallet).mock.lastCall![1]).toBe('/right-vault');
+    });
+
     it('saves neither the key nor the passphrase', async () => {
       vi.stubEnv('W_PASS', 'fake-passphrase');
       configure({ passphrase_env: 'W_PASS' });
@@ -1474,6 +1512,19 @@ describe('the MCP purchase tool', () => {
     vi.stubEnv('CARDS402_BASE_URL', '');
     expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
     expect(apiRequests()).toEqual(['api.test test-key']);
+  });
+
+  it('resumes with a passphrase that was set after the purchase failed', async () => {
+    walletFails(signTransaction, 'decryption failed: aead::Error');
+    stubApi();
+    const { text } = await buy();
+    expect(text).toContain(`purchase --resume ${ORDER_ID}`);
+    expect(text).toMatch(/--passphrase-env .*--vault-path/);
+
+    vi.stubEnv('OWS_WALLET_PASSPHRASE', 'fake-passphrase');
+    stubApi({ order: awaitingPayment, stream: ready });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+    expect(vi.mocked(signTransaction).mock.lastCall![3]).toBe('fake-passphrase');
   });
 
   it('gives no resume command for an unpaid order that could not be saved', async () => {

@@ -6,7 +6,13 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
-import { clearOrder, loadSavedOrder, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
+import {
+  clearOrder,
+  loadSavedOrder,
+  purchaseAndSave,
+  reviewSavedOrder,
+  walletHint,
+} from './commands/purchase';
 import { Cards402Client } from './client';
 import { ResumableError, failureReason } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
@@ -557,7 +563,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
             ? 'Call check_order with this order_id to follow the order and collect the card.'
             : loadSavedOrder(err.orderId)
               ? 'There is nothing to collect yet, and no need for a new order. ' +
-                resumeCommand(err.orderId)
+                `${resumeCommand(err.orderId)}\n${walletHint(err)}`
               : 'There is nothing to collect, and the order could not be saved to finish it later. It is safe to buy again.');
       return {
         content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
