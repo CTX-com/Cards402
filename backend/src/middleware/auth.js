@@ -26,8 +26,8 @@ const KEY_MAX_LENGTH = 128; // anything longer is either wrong or hostile
 // Adversarial audit F1-auth.
 const MAX_AUTH_CANDIDATES = 20;
 
-// Per-IP budget of rejected keys, so guessing can't buy unlimited bcrypt work. Only keys proven
-// missing or wrong count: a suspended or expired key must not lock out its neighbours on the IP.
+// Per-IP budget of missing or wrong keys, to limit the bcrypt work guessing can buy. Simultaneous
+// requests can overshoot it. A real key never counts, or it would lock out others on its IP.
 const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_FAILURE_LIMIT = parseInt(process.env.AUTH_FAILURE_LIMIT_PER_WINDOW || '60', 10);
 const authFailures = new MemoryStore();
@@ -95,12 +95,14 @@ module.exports = async function auth(req, res, next) {
   // fallback catches any legacy rows created before the column existed
   // (very old installs); it's typically zero extra rows on modern DBs.
   // LIMIT MAX_AUTH_CANDIDATES bounds the DoS amplifier — see the
-  // constant's comment for the rationale.
+  // constant's comment for the rationale. The order keeps disabled
+  // legacy rows from crowding out keys that can still authenticate.
   const candidates = /** @type {any[]} */ (
     db
       .prepare(
         `SELECT * FROM api_keys
-         WHERE enabled = 1 AND (key_prefix = ? OR key_prefix IS NULL)
+         WHERE key_prefix = ? OR key_prefix IS NULL
+         ORDER BY key_prefix IS NULL, enabled DESC
          LIMIT ?`,
       )
       .all(keyPrefix, MAX_AUTH_CANDIDATES)
@@ -121,6 +123,9 @@ module.exports = async function auth(req, res, next) {
       continue;
     }
     if (!matched) continue;
+
+    // Same answer as a wrong key, so a disabled key isn't revealed as real.
+    if (!candidate.enabled) return res.status(401).json({ error: 'invalid_api_key' });
 
     // Post-match gates. Each returns a specific error so legitimate key
     // holders can tell the difference between "your key is wrong" and

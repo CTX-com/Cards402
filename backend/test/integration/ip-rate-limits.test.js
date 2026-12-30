@@ -125,6 +125,29 @@ describe('per-IP rate limits', () => {
       });
     }
 
+    it('is not spent by a disabled key, which leaves a healthy key on the same IP working', async () => {
+      const [disabled, healthy] = [await createTestKey({ enabled: 0 }), await createTestKey()];
+      const send = (key) =>
+        request.get('/v1/usage').set('X-Api-Key', key).set('X-Forwarded-For', `203.0.${subnet}.1`);
+      for (let i = 0; i < LIMIT + 5; i++) {
+        const res = await send(disabled.key);
+        assert.equal(res.status, 401);
+        assert.deepEqual(res.body, { error: 'invalid_api_key' });
+      }
+      assert.equal((await send(healthy.key)).status, 200);
+    });
+
+    it('disabled legacy keys do not crowd out an enabled one', async () => {
+      for (let i = 0; i < 20; i++) await createTestKey({ enabled: 0 });
+      const { key } = await createTestKey();
+      db.prepare(`UPDATE api_keys SET key_prefix = NULL`).run();
+      const res = await request
+        .get('/v1/usage')
+        .set('X-Api-Key', key)
+        .set('X-Forwarded-For', `203.0.${subnet}.1`);
+      assert.equal(res.status, 200);
+    });
+
     it('once spent, refuses every request before the hash compare', async (t) => {
       const ip = `203.0.${subnet}.1`;
       const { key } = await createTestKey();

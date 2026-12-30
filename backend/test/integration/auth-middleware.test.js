@@ -74,10 +74,8 @@ describe('auth middleware — /v1/* api key verification', () => {
     const { key } = await createTestKey({ label: 'disabled', enabled: 0 });
     const res = await request.get('/v1/usage').set('X-Api-Key', key);
     assert.equal(res.status, 401);
-    // Disabled keys aren't even included in the candidate SELECT, so
-    // they come back as generic invalid_api_key — there's no
-    // "api_key_disabled" leak.
-    assert.equal(res.body.error, 'invalid_api_key');
+    // Identical to a wrong key: no "api_key_disabled" leak.
+    assert.deepEqual(res.body, { error: 'invalid_api_key' });
   });
 
   it('rejects an expired key with api_key_expired', async () => {
