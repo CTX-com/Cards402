@@ -1312,9 +1312,9 @@ try {
             actually need for production: <Code>purchaseCardOWS()</Code> throws it for every
             non-terminal failure once the order exists, with the original error (such as{' '}
             <Code>WaitTimeoutError</Code> or <Code>AuthError</Code>) in <Code>cause</Code>. Resuming
-            pays only if no payment was taken, and otherwise waits. If an{' '}
-            <Code>OrderFailedError</Code> has <Code>mayBePaid</Code> set, a payment may have been
-            taken for an expired order: do not pay again, contact support@cards402.com.
+            with the error&apos;s own fields pays only if no payment was taken, and otherwise waits.
+            If an <Code>OrderFailedError</Code> has <Code>mayBePaid</Code> set, a payment may have
+            been taken for an expired order: do not pay again, contact support@cards402.com.
           </Para>
         </Section>
 
