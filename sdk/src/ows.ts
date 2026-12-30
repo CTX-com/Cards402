@@ -656,6 +656,11 @@ export async function completePurchase(
         ? { orderId: opts.resume }
         : undefined
       : opts.resume;
+  if (resume?.payment && resume.payment.order_id !== resume.orderId) {
+    throw new Error(
+      `resume.payment is for order ${resume.payment.order_id}, not for order ${resume.orderId}`,
+    );
+  }
   let orderId: string;
   let payment: PaymentInstructions | undefined;
   let txHash: string | undefined;
@@ -668,6 +673,15 @@ export async function completePurchase(
 
   const resumable = (reason: string, cause?: unknown) =>
     new ResumableError(orderId, reason, phase, txHash, cause, { txExpiresAt, mayBePaid });
+  /** Report an order that has no new payment yet. */
+  const report = async (progress: PurchaseProgress) => {
+    try {
+      await opts.onProgress?.(progress);
+    } catch (err) {
+      if (err instanceof ResumableError || (!txHash && !wrapUnsent)) throw err;
+      throw resumable(errorMessage(err), err);
+    }
+  };
   const settle = (paid: boolean) => {
     phase = paid ? 'paid' : 'unpaid';
     mayBePaid = confirmed = paid;
@@ -730,14 +744,14 @@ export async function completePurchase(
       payment ??= status.payment;
     }
     if (!mayBePaid && payment) {
-      await opts.onProgress?.({ orderId, phase: 'unpaid', txHash, txExpiresAt, mayBePaid });
+      await report({ orderId, phase: 'unpaid', txHash, txExpiresAt, mayBePaid });
     }
   } else {
     const order = await client.createOrder({ amount_usdc: opts.amountUsdc });
     orderId = order.order_id;
     if (order.phase === 'ready' && order.card) return { ...order.card, order_id: orderId };
     payment = order.payment;
-    await opts.onProgress?.({ orderId, phase: 'unpaid', mayBePaid });
+    await report({ orderId, phase: 'unpaid', mayBePaid });
     if (!payment) {
       throw resumable(
         order.phase === 'awaiting_approval'

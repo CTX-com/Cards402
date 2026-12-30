@@ -227,6 +227,14 @@ describe.each(flows)('%s', (_name, purchase) => {
     expect(message).not.toContain('--resume');
   });
 
+  it('refuses the payment of another order before any request', async () => {
+    stubApi({ order: awaitingPayment, stream: ready });
+    const err = await failure(purchase({ resume: { orderId: 'order-2', payment: PAYMENT } }));
+    expect(err.message).toContain('resume.payment is for order order-1, not for order order-2');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+  });
+
   it('keeps the underlying error as the cause', async () => {
     stubApi({ order: json(401, { error: 'invalid_api_key' }) });
     expect(await failure(purchase())).toMatchObject({ cause: expect.any(AuthError) });
@@ -739,6 +747,22 @@ describe('no order is paid twice', () => {
       }
     },
   );
+});
+
+it('purchaseCardOWS keeps the order when onProgress throws before a payment', async () => {
+  const cause = new Error('disk full');
+  const onProgress = () => Promise.reject(cause);
+  stubApi({ order: awaitingPayment, horizon: text(404, '') });
+  const bought = await failure(flows[0][1]({ onProgress }));
+  expect(bought).toBeInstanceOf(ResumableError);
+  expect(bought).toMatchObject({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, cause });
+
+  const known = { orderId: ORDER_ID, phase: 'unpaid' as const, txHash: 'tx-1' };
+  const resume = { ...known, txExpiresAt: EXPIRES };
+  const resumed = await failure(flows[0][1]({ onProgress, resume }));
+  expect(resumed).toBeInstanceOf(ResumableError);
+  expect(resumed).toMatchObject({ ...resume, mayBePaid: false, cause });
+  expect(submitSorobanTx).not.toHaveBeenCalled();
 });
 
 it('purchaseCard leaves errors from before the payment was sent alone', async () => {
