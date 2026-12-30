@@ -134,6 +134,7 @@ let createTestKey;
 let createTestSession;
 let resetDb;
 let handlePayment;
+let expireStaleOrders;
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -183,6 +184,7 @@ before(async () => {
   // 5. Now load the backend and the extracted handler.
   ({ request, db, createTestKey, createTestSession, resetDb } = require('../helpers/app'));
   ({ handlePayment } = require('../../src/payment-handler'));
+  ({ expireStaleOrders } = require('../../src/jobs'));
 });
 
 after(async () => {
@@ -776,12 +778,39 @@ describe('e2e cards402 ↔ vcc: payment amount validation (audit F0/F7)', () => 
       });
     }
 
-    it('still refuses less XLM than was quoted', async () => {
+    for (const [asset, field, reason] of [
+      ['usdc_soroban', 'usdc', 'underpaid_usdc'],
+      ['xlm_soroban', 'xlm', 'underpaid_xlm'],
+    ]) {
+      it(`still refuses one stroop less ${field} than was quoted`, async () => {
+        const { orderId, payment } = await approvedOrder();
+        const short = (Number(payment[field].amount) - 0.0000001).toFixed(7);
+        assert.deepEqual(await pay(orderId, asset, short), {
+          status: 'pending_payment',
+          unmatched: [{ reason }],
+        });
+      });
+    }
+
+    it('gives the agent the full two hours to pay, counted from the approval', async () => {
       const { orderId, payment } = await approvedOrder();
-      const short = (Number(payment.xlm.amount) - 1).toFixed(7);
-      const { status, unmatched } = await pay(orderId, 'xlm_soroban', short);
-      assert.equal(status, 'pending_payment');
-      assert.deepEqual(unmatched, [{ reason: 'underpaid_xlm' }]);
+      const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+      const age = (created, decided) => {
+        db.prepare(`UPDATE orders SET created_at = ? WHERE id = ?`).run(
+          minutesAgo(created),
+          orderId,
+        );
+        db.prepare(`UPDATE approval_requests SET decided_at = ? WHERE order_id = ?`).run(
+          minutesAgo(decided),
+          orderId,
+        );
+        expireStaleOrders();
+        return db.prepare(`SELECT status FROM orders WHERE id = ?`).get(orderId).status;
+      };
+      assert.equal(age(238, 119), 'pending_payment');
+      assert.equal((await pay(orderId, 'usdc_soroban', payment.usdc.amount)).status, 'ordering');
+      db.prepare(`UPDATE orders SET status = 'pending_payment' WHERE id = ?`).run(orderId);
+      assert.equal(age(240, 121), 'expired');
     });
   });
 

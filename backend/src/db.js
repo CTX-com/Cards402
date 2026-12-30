@@ -961,4 +961,11 @@ if (!consecutiveFailures) {
   db.prepare(`INSERT INTO system_state (key, value) VALUES ('consecutive_failures', '0')`).run();
 }
 
+// Orders approved by earlier builds show an XLM quote but lack the stored copy payments are checked
+// against. Not a migration: a version bump would stop an older build from starting.
+db.prepare(
+  `UPDATE orders SET expected_xlm_amount = json_extract(vcc_payment_json, '$.xlm.amount')
+   WHERE status = 'pending_payment' AND expected_xlm_amount IS NULL AND json_valid(vcc_payment_json)`,
+).run();
+
 module.exports = db;
