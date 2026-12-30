@@ -309,13 +309,17 @@ export function clearOrder(orderId: string): void {
 /**
  * purchaseCardOWS, keeping the order on disk until its outcome is final so
  * that `purchase --resume` can finish it. Shared by the CLI and the MCP tool.
- * The order is also kept once `signal` aborts, as nobody receives the outcome.
+ * Once `signal` aborts, no order is created and no payment sent, and the order
+ * is kept, as nobody receives the outcome.
  */
 export async function purchaseAndSave(
   opts: PurchaseCardOwsOpts,
   asset: 'usdc' | 'xlm' | null,
   signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<typeof purchaseCardOWS>>> {
+  if (signal?.aborted) {
+    throw new Error('the request was cancelled before an order was created, so nothing was bought');
+  }
   let knownHash = typeof opts.resume === 'object' ? opts.resume.txHash : undefined;
   const save = (from: PurchaseProgress | ResumableError) => {
     const { orderId, phase, txHash, txExpiresAt, mayBePaid } = from;
@@ -342,6 +346,12 @@ export async function purchaseAndSave(
           const reason = 'another process is already paying it';
           throw new ResumableError(orderId, reason, 'unpaid', other.txHash, undefined, {
             txExpiresAt: other.txExpiresAt,
+          });
+        }
+        if (signal?.aborted) {
+          const reason = 'the request was cancelled before a payment was sent';
+          throw new ResumableError(orderId, reason, 'unpaid', undefined, undefined, {
+            mayBePaid: false,
           });
         }
         if (!asset) {

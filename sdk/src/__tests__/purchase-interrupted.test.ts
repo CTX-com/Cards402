@@ -1002,6 +1002,8 @@ describe('the MCP purchase tool', () => {
   const args = { amount_usdc: '10.00', payment_asset: 'xlm' };
   const buy = (signal?: AbortSignal) => call('purchase_vcc', args, signal);
   const check = (signal?: AbortSignal) => call('check_order', { order_id: ORDER_ID }, signal);
+  const creates = () =>
+    vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST').length;
 
   it('names the order and says not to buy again when it may be paid', async () => {
     stubApi({ order: json(429, { error: 'too_many_failed_auth_attempts' }) });
@@ -1080,6 +1082,58 @@ describe('the MCP purchase tool', () => {
     expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
     expect((await check()).text).toContain(CARD.number);
     expect(loadSavedOrder(ORDER_ID)).toBeNull();
+  });
+
+  it('creates no order once the client has cancelled', async () => {
+    stubApi({ stream: ready });
+    const { isError, text } = await buy(AbortSignal.abort());
+    expect(isError).toBe(true);
+    expect(text).toContain('nothing was bought');
+    expect(creates()).toBe(0);
+    expect(fs.readdirSync(tmpDir)).toEqual([]);
+  });
+
+  it.each([
+    ['while the order is created', 'create', 0],
+    ['while the payment is built', 'build', 1],
+  ])('sends nothing when the client cancels %s', async (_n, step, builds) => {
+    const client = new AbortController();
+    const { tx, server } = await buildContractPaymentTx({} as never);
+    vi.mocked(buildContractPaymentTx)
+      .mockClear()
+      .mockImplementation(async () => {
+        client.abort();
+        return { tx, server };
+      });
+    const create = json(201, { order_id: ORDER_ID, payment: PAYMENT });
+    stubApi({
+      create: () => {
+        if (step === 'create') client.abort();
+        return create();
+      },
+      stream: ready,
+    });
+    expect((await buy(client.signal)).text).toContain('No payment was taken');
+    expect(buildContractPaymentTx).toHaveBeenCalledTimes(builds);
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+    const saved = loadSavedOrder(ORDER_ID);
+    expect(saved).toMatchObject({ phase: 'unpaid', mayBePaid: false, asset: 'xlm' });
+    expect(saved!.txHash).toBeUndefined();
+  });
+
+  it('does not send a dropped payment again once the client has cancelled', async () => {
+    const client = new AbortController();
+    vi.mocked(submitSorobanTx).mockImplementationOnce(async () => {
+      client.abort();
+      const { setTimeout: later } = globalThis;
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void) =>
+        later(f, 0)) as never);
+      throw submitError({ txHash: 'tx-new', dropped: true });
+    });
+    stubApi({ stream: ready });
+    await buy(client.signal);
+    expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+    expect(loadSavedOrder(ORDER_ID)).toMatchObject({ txHash: 'tx-new', mayBePaid: false });
   });
 
   it('buys whenever it is called, and keeps the record of an earlier order', async () => {
