@@ -248,7 +248,7 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 
 If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt, mayBePaid }`. These functions save nothing, so `cards402 purchase --resume <order-id>` is only for orders bought with the CLI or the MCP server. Resuming pays only if `mayBePaid` is false, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
 
-`OrderFailedError` (failed, refunded, rejected, expired) is final. If it has a `txHash`, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com.
+`OrderFailedError` (failed, refunded, rejected, expired) is final. If its `mayBePaid` is true, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com with the order id and the `txHash`, if there is one.
 
 In MCP, follow the error text: `check_order` when the order may be paid, the printed resume command when it is not. `purchase_vcc` buys a new card every time it is called. If a call times out, call `check_order` with the order id if you have one; otherwise look at your orders (`GET /v1/orders`, or `client.listOrders()` in the SDK) before buying again.
 
