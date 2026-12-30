@@ -156,7 +156,13 @@ function saveOrder(state: LastOrderState): void {
     const body = JSON.stringify({ savedAt: new Date().toISOString(), ...state }, null, 2);
     const tmp = `${p}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try {
-      fs.writeFileSync(tmp, body, { mode: 0o600 });
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, body);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, p);
     } catch {
       try {
@@ -175,7 +181,7 @@ function saveOrder(state: LastOrderState): void {
     }
   } catch {
     process.stderr.write(
-      `⚠ Could not save order ${state.orderId} to ${stateDir()}.\n` +
+      `⚠ Could not save order ${state.orderId} to ${process.env.CARDS402_CONFIG_DIR || '~/.cards402'}.\n` +
         '  Keep the order id: you need it if this purchase is interrupted.\n',
     );
     // An older record would let --resume pay again without checking this tx.
@@ -194,8 +200,10 @@ function saveOrder(state: LastOrderState): void {
 // corruption or a symlink to a large file would OOM the process.
 const MAX_LAST_ORDER_BYTES = 16 * 1024;
 
-function readOrder(file: string): LastOrderState | null {
+// Takes a function because finding the path throws when there is no home directory.
+function readOrder(locate: () => string): LastOrderState | null {
   try {
+    const file = locate();
     // F1-purchase: check size before reading.
     const stat = fs.statSync(file);
     if (stat.size > MAX_LAST_ORDER_BYTES) return null;
@@ -230,12 +238,12 @@ function readOrder(file: string): LastOrderState | null {
 
 /** Read the last-order file of an older version: JSON, or a bare order id. */
 export function loadLastOrder(): LastOrderState | null {
-  return readOrder(lastOrderFile());
+  return readOrder(lastOrderFile);
 }
 
 export function loadSavedOrder(orderId: string): LastOrderState | null {
   const last = loadLastOrder();
-  return readOrder(orderFile(orderId)) ?? (last?.orderId === orderId ? last : null);
+  return readOrder(() => orderFile(orderId)) ?? (last?.orderId === orderId ? last : null);
 }
 
 function savedOrders(): LastOrderState[] {
@@ -245,7 +253,7 @@ function savedOrders(): LastOrderState[] {
   } catch {
     /* nothing saved yet */
   }
-  const orders = [loadLastOrder(), ...files.map((f) => readOrder(path.join(stateDir(), f)))];
+  const orders = [loadLastOrder(), ...files.map((f) => readOrder(() => path.join(stateDir(), f)))];
   // By id, so a newer record replaces the last-order one.
   return [...new Map(orders.flatMap((o) => (o ? [[o.orderId, o]] : []))).values()];
 }
@@ -295,11 +303,11 @@ export async function reviewSavedOrder(
 }
 
 export function clearOrder(orderId: string): void {
-  const files = [orderFile(orderId)];
-  if (loadLastOrder()?.orderId === orderId) files.push(lastOrderFile());
+  const files = [() => orderFile(orderId)];
+  if (loadLastOrder()?.orderId === orderId) files.push(lastOrderFile);
   for (const file of files) {
     try {
-      fs.unlinkSync(file);
+      fs.unlinkSync(file());
     } catch {
       /* non-fatal */
     }
@@ -309,8 +317,12 @@ export function clearOrder(orderId: string): void {
 /**
  * purchaseCardOWS, keeping the order on disk until its outcome is final so
  * that `purchase --resume` can finish it. Shared by the CLI and the MCP tool.
- * Once `signal` aborts, no order is created and no payment sent, and the order
- * is kept, as nobody receives the outcome.
+ *
+ * `signal` is checked before the order is created, after it is created, and just
+ * before a signed payment is first sent. It does not interrupt retries of a
+ * request already under way: creating the order, adding a trustline, or
+ * re-sending the same signed transaction while the network is busy. Once it
+ * aborts the order is kept, as nobody receives the outcome.
  */
 export async function purchaseAndSave(
   opts: PurchaseCardOwsOpts,
@@ -377,8 +389,9 @@ export async function purchaseAndSave(
   } catch (err) {
     if (err instanceof OrderFailedError) {
       const saved = loadSavedOrder(err.orderId);
-      if (!err.mayBePaid) clear(err.orderId);
-      else if (saved) saveOrder({ ...saved, expired: true });
+      if (err.mayBePaid) {
+        if (saved) saveOrder({ ...saved, expired: true });
+      } else if (!otherPayment(err.orderId)) clear(err.orderId);
     }
     // A bare id that only waited taught us nothing worth saving.
     const learned = typeof opts.resume !== 'string' || !(err as ResumableError).mayBePaid;

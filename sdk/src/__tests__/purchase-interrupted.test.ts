@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 
 type Handler = (req: unknown, extra: { signal: AbortSignal }) => Promise<unknown>;
 const handlers = vi.hoisted(() => [] as Handler[]);
@@ -137,6 +138,20 @@ const failure = (p: Promise<unknown>) =>
     (e: unknown) => e as Error,
   );
 const submitError = (fields: object) => Object.assign(new Error('submit failed'), fields);
+
+/** Replace functions of a node module, for importers too, while `run` runs. */
+async function withBuiltin<T>(name: string, stubs: object, run: () => Promise<T>): Promise<T> {
+  const builtin = createRequire(import.meta.url)(name) as Record<string, unknown>;
+  const original = Object.fromEntries(Object.keys(stubs).map((key) => [key, builtin[key]]));
+  Object.assign(builtin, stubs);
+  syncBuiltinESMExports();
+  try {
+    return await run();
+  } finally {
+    Object.assign(builtin, original);
+    syncBuiltinESMExports();
+  }
+}
 
 let tmpDir: string;
 
@@ -1021,6 +1036,30 @@ describe('CLI saved state', () => {
     expect(errors()).toContain(`Could not save order ${ORDER_ID}`);
   });
 
+  it('flushes each saved order to the disk before the rename', async () => {
+    const steps: string[] = [];
+    const { fsyncSync, renameSync } = fs;
+    const stubs = {
+      fsyncSync: (fd: number) => (steps.push('fsync'), fsyncSync(fd)),
+      renameSync: (from: string, to: string) => (steps.push('rename'), renameSync(from, to)),
+    };
+    stubApi({ stream: ready });
+    expect(await withBuiltin('fs', stubs, () => purchaseCommand(buy))).toBe(0);
+    expect(steps).toEqual(['fsync', 'rename', 'fsync', 'rename']);
+  });
+
+  it('keeps the payment that another process saved when the order fails', async () => {
+    save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset: 'xlm' });
+    stubApi({
+      order: () => {
+        save({ orderId: ORDER_ID, phase: 'unpaid', asset: 'xlm', txHash: 'tx-other' });
+        return json(200, { phase: 'expired' })();
+      },
+    });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+    expect(saved()).toMatchObject({ txHash: 'tx-other' });
+  });
+
   it('leaves no record saying nothing was sent when saving the hash fails', async () => {
     const { stringify } = JSON;
     vi.spyOn(JSON, 'stringify').mockImplementation(((value: {
@@ -1164,6 +1203,20 @@ describe('the MCP purchase tool', () => {
     expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
     expect((await check()).text).toContain(CARD.number);
     expect(loadSavedOrder(ORDER_ID)).toBeNull();
+  });
+
+  it('buys the card although there is no home directory to save the order in', async () => {
+    vi.stubEnv('CARDS402_CONFIG_DIR', '');
+    const homedir = () => {
+      throw new Error('no home directory');
+    };
+    stubApi({ stream: ready });
+    const { text } = await withBuiltin('os', { homedir }, () => buy());
+    expect(text).toContain('Virtual Visa Card Ready');
+    expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(process.stderr.write).mock.calls.join('')).toContain(
+      `Could not save order ${ORDER_ID}`,
+    );
   });
 
   it('creates no order once the client has cancelled', async () => {
