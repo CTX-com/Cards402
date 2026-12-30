@@ -19,6 +19,8 @@ import {
   decimalToStroops,
   selectContractCall,
   InsufficientFeeError,
+  signedTx,
+  type SignedTx,
 } from './soroban';
 
 const USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
@@ -97,6 +99,8 @@ export interface PayOpts {
   paymentAsset?: 'usdc' | 'xlm';
   networkPassphrase?: string;
   sorobanRpcUrl?: string;
+  /** Called with each signed payment tx just before it is sent. Throwing stops the send. */
+  onSigned?: (tx: SignedTx) => void;
 }
 
 /**
@@ -138,6 +142,7 @@ export async function payViaContract(opts: PayOpts): Promise<string> {
       fee,
     });
     tx.sign(keypair);
+    opts.onSigned?.(signedTx(tx));
     try {
       return await submitSorobanTx(tx, server, getHorizonUrl(networkPassphrase));
     } catch (err) {
@@ -154,8 +159,9 @@ export async function payViaContract(opts: PayOpts): Promise<string> {
 /**
  * Full purchase flow with a raw keypair: create order → invoke contract →
  * wait for card. Failures after a payment was or may have been sent are thrown
- * as ResumableError; pass its `{ orderId, txHash, phase }` as `resume` to pick
- * the order back up. `resume` takes the same shapes as in purchaseCardOWS.
+ * as ResumableError; pass its `{ orderId, txHash, phase, txExpiresAt }` as
+ * `resume` to pick the order back up. `resume` and `onProgress` work as in
+ * purchaseCardOWS.
  */
 export async function purchaseCard(opts: {
   apiKey: string;
@@ -166,6 +172,7 @@ export async function purchaseCard(opts: {
   networkPassphrase?: string;
   sorobanRpcUrl?: string;
   resume?: PurchaseCardOwsOpts['resume'];
+  onProgress?: PurchaseCardOwsOpts['onProgress'];
   waitForCardOpts?: { timeoutMs?: number; intervalMs?: number };
 }): Promise<CardDetails & { order_id: string }> {
   const { Cards402Client } = await import('./client');
@@ -176,8 +183,9 @@ export async function purchaseCard(opts: {
   return completePurchase(
     client,
     opts,
-    (payment) =>
+    (payment, onSigned) =>
       payViaContract({
+        onSigned,
         walletSecret: opts.walletSecret,
         payment,
         paymentAsset,

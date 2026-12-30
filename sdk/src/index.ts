@@ -40,6 +40,7 @@ export type {
   PayViaContractOwsOpts,
   PayVCCOwsOpts,
   PurchaseCardOwsOpts,
+  PurchaseProgress,
   OnboardAgentOpts,
   OnboardAgentResult,
 } from './ows';

@@ -16,6 +16,7 @@ import {
   OrderFailedError,
   WaitTimeoutError,
   AuthError as AuthErrorCtor,
+  EXPIRED_REASON,
 } from './errors';
 
 export interface Budget {
@@ -63,6 +64,8 @@ export interface PaymentInstructions {
 export interface OrderResponse {
   order_id: string;
   status: string;
+  /** 'awaiting_approval' when the owner must approve first; `payment` is then absent. */
+  phase?: OrderPhase;
   payment: PaymentInstructions;
   poll_url: string;
   budget: Budget;
@@ -418,11 +421,7 @@ export class Cards402Client {
             throw new OrderFailedError(orderId, payload.error ?? payload.phase, payload.refund);
           }
           if (payload.phase === 'expired') {
-            throw new OrderFailedError(
-              orderId,
-              'Payment window expired — no funds were taken',
-              undefined,
-            );
+            throw new OrderFailedError(orderId, EXPIRED_REASON);
           }
         }
       }
@@ -450,11 +449,7 @@ export class Cards402Client {
       }
 
       if (order.phase === 'expired') {
-        throw new OrderFailedError(
-          orderId,
-          'Payment window expired — no funds were taken',
-          undefined,
-        );
+        throw new OrderFailedError(orderId, EXPIRED_REASON);
       }
 
       await new Promise((r) => setTimeout(r, intervalMs));
