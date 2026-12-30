@@ -192,7 +192,11 @@ export default function PlatformOverviewPage() {
               value={
                 data.watcher.age_seconds !== null ? `${data.watcher.age_seconds}s ago` : 'unknown'
               }
-              hint={data.watcher.last_ledger ? `ledger ${data.watcher.last_ledger}` : undefined}
+              hint={
+                data.watcher.last_ledger
+                  ? `last event ledger ${data.watcher.last_ledger}`
+                  : undefined
+              }
             />
             <StatusRow
               label="Dead-letter (24h)"
