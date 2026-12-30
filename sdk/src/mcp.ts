@@ -6,7 +6,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
-import { clearOrder, openPayments, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
+import { clearOrder, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
 import { Cards402Client } from './client';
 import { ResumableError } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
@@ -56,11 +56,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             enum: ['auto', 'usdc', 'xlm'],
             description:
               "Payment asset: 'auto' (default — picks USDC if the wallet has enough, else XLM), 'usdc', or 'xlm'.",
-          },
-          buy_another: {
-            type: 'boolean',
-            description:
-              'Buy a new card even though an earlier order may already be paid and is unfinished. Default: false.',
           },
         },
         required: ['amount_usdc'],
@@ -408,35 +403,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       };
     }
 
-    const autoPickNotes: string[] = [];
-    const unfinished = rawArgs.buy_another === true ? [] : openPayments();
-    for (const { orderId } of unfinished) {
-      let text: string;
-      try {
-        const client = new Cards402Client({ apiKey: API_KEY, baseUrl: BASE_URL });
-        const order = await client.getOrder(orderId);
-        const saved = await reviewSavedOrder(orderId, order.phase);
-        if (saved?.expired) autoPickNotes.push(expiredNote(saved));
-        if (!saved || saved.expired || saved.mayBePaid === false) continue;
-        text =
-          `Order ${orderId} from an earlier purchase may already be paid (phase: ${order.phase}), so no new card was bought. ` +
-          'Call check_order with this order_id to follow it and collect the card.';
-      } catch (err) {
-        const message = err instanceof Error ? err.message.slice(0, 200) : 'unknown error';
-        text =
-          `Order ${orderId} from an earlier purchase may already be paid, but its status could not be checked (${message}), so no new card was bought. ` +
-          'Try again, or call check_order with this order_id.';
-      }
-      text += ' To buy another card anyway, call purchase_vcc with buy_another: true.';
-      return { content: [{ type: 'text', text }], isError: true };
-    }
-
     // Pre-purchase balance check. Also resolves payment_asset when the
     // caller asked for 'auto': pick USDC if the wallet holds enough,
     // else fall back to XLM. Matches the CLI's `purchase --asset auto`
     // behaviour at sdk/src/commands/purchase.ts:184 so agents see the
     // same resolution logic regardless of which surface they use.
     let payment_asset: 'usdc' | 'xlm';
+    const autoPickNotes: string[] = [];
 
     try {
       const balance = await getOWSBalance(OWS_WALLET_NAME, OWS_VAULT_PATH);

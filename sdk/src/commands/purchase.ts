@@ -251,7 +251,7 @@ function savedOrders(): LastOrderState[] {
 }
 
 /** Saved orders that may be paid and can still be finished. */
-export function openPayments(): LastOrderState[] {
+function openPayments(): LastOrderState[] {
   return savedOrders().filter((o) => o.mayBePaid !== false && !o.expired);
 }
 

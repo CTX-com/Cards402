@@ -105,7 +105,7 @@ Add to your client's `mcpServers` config:
 }
 ```
 
-The MCP server exposes four tools: `setup_wallet`, `check_budget`, `check_order`, and `purchase_vcc`. `purchase_vcc` does not buy while an earlier order may be paid and is unfinished, unless you pass `buy_another: true`.
+The MCP server exposes four tools: `setup_wallet`, `check_budget`, `check_order`, and `purchase_vcc`. `purchase_vcc` buys a new card every time it is called. If a call times out, call `check_order` with the order id if you have one; otherwise look at your orders (`GET /v1/orders`, or `client.listOrders()` in the SDK) before buying again.
 
 ## Error handling
 
