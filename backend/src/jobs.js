@@ -148,7 +148,7 @@ async function callPayCtxOrderWithAmbiguousPark(paymentUrl, opts, orderId, short
   }
 }
 
-// Expire pending_payment orders where the payment window has closed (2 hours).
+// Expire pending_payment orders 2 hours after they became payable (created, or approved).
 // Fires webhooks to notify agents so they don't keep polling.
 async function expireStaleOrders() {
   const { enqueueWebhook } = require('./fulfillment');
@@ -176,9 +176,14 @@ async function expireStaleOrders() {
       `
     UPDATE orders SET status = 'expired', updated_at = ?
     WHERE status = 'pending_payment' AND datetime(created_at) < datetime(?)
+      AND NOT EXISTS (
+        SELECT 1 FROM approval_requests a
+        WHERE a.order_id = orders.id AND a.status = 'approved'
+          AND datetime(a.decided_at) >= datetime(?)
+      )
   `,
     )
-    .run(now, cutoff);
+    .run(now, cutoff, cutoff);
 
   if (result.changes === 0) return;
 
