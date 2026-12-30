@@ -207,7 +207,7 @@ async function expireStaleOrders() {
           order_id: order.id,
           status: 'expired',
           phase: 'expired',
-          note: 'Payment window expired. No funds were taken.',
+          note: 'Payment window expired. No payment was credited. If you sent one, contact support@cards402.com with the order id and transaction hash.',
         },
         order.webhook_secret || null,
       ).catch(() => {});

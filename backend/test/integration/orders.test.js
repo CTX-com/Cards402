@@ -280,7 +280,7 @@ describe('GET /v1/orders/:id', () => {
     const orderId = seedOrder({ api_key_id: key.id, status: 'expired' });
     const res = await request.get(`/v1/orders/${orderId}`).set('X-Api-Key', key.key);
     assert.equal(res.body.phase, 'expired');
-    assert.ok(res.body.note);
+    assert.match(res.body.note, /No payment was credited\..*order id and transaction hash/);
   });
 
   // Adversarial audit F1-orders-stream (2026-04-15). The SSE endpoint

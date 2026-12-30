@@ -1154,13 +1154,10 @@ def wait_for_card(api_url: str, order_id: str, key: str):
   "order_id": "a3f7c2d1-4e8b-4f0a-9c2d-1b3e5a7f9c0e",
   "status": "expired",
   "phase": "expired",
-  "note": "Payment window expired. No funds were taken."
+  "note": "Payment window expired. No payment was credited. If you sent one, contact support@cards402.com with the order id and transaction hash."
 }`}
           </CodeBlock>
-          <Para>
-            The note means that no payment was credited. If you sent one, contact
-            support@cards402.com with the order id and transaction hash, and do not buy again.
-          </Para>
+          <Para>If you sent a payment, do not buy again.</Para>
 
           <SubTitle>approved — approval request accepted (order unblocked)</SubTitle>
           <CodeBlock>

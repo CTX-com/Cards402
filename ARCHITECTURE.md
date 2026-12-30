@@ -135,7 +135,7 @@ After `STUCK_RETRY_AFTER_MS = 2 min` of inactivity the reconciler retries the ne
 
 - **Any fulfillment step throws** → order moves to `failed`, `error` is recorded, `scheduleRefund(orderId)` queues a refund to `sender_address` in the same asset the agent paid with (USDC if `payment_asset = 'usdc_soroban'`, XLM if `'xlm_soroban'`). The refund txid is stored in `refund_stellar_txid` in the DB (the original payment txid stays in `stellar_txid`) and exposed to agents on `GET /v1/orders/:id` as `refund.stellar_txid` (nested object).
 - **Manual freeze** (`system_state.frozen = '1'`) → `/v1/orders` returns 503. Nothing sets this automatically. Owner unfreezes via `POST /admin/system/unfreeze`.
-- **Payment never arrives** → the order expires after 2 hours (`expireStaleOrders` in `jobs.js`) and moves to `expired`; no funds were taken.
+- **Payment never arrives** → the order expires after 2 hours (`expireStaleOrders` in `jobs.js`) and moves to `expired`; no payment was credited. If one was sent, the agent should contact support with the order id and transaction hash.
 - **Approval times out** → `expireApprovalRequests` moves the approval to `expired` and the order to `rejected` after 2 hours.
 - **Unmatched payment** (payment event whose `order_id` doesn't exist, or for a non-`pending_payment` order) → row written to `unmatched_payments` for manual or automated refund.
 

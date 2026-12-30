@@ -96,6 +96,20 @@ describe('expireStaleOrders', () => {
       assert.equal(db.prepare(`SELECT status FROM orders WHERE id = ?`).get(id).status, 'expired');
     }
   });
+
+  it('tells the webhook that no payment was credited', (t) => {
+    const enqueue = t.mock.method(
+      require('../../src/fulfillment'),
+      'enqueueWebhook',
+      async () => {},
+    );
+    const id = seedOrderAt({ minutesAgo: 121 });
+    db.prepare(`UPDATE orders SET webhook_url = 'https://example.com/hook' WHERE id = ?`).run(id);
+    expireStaleOrders();
+    const payload = enqueue.mock.calls[0].arguments[1];
+    assert.deepEqual(Object.keys(payload), ['order_id', 'status', 'phase', 'note']);
+    assert.match(payload.note, /No payment was credited\..*order id and transaction hash/);
+  });
 });
 
 // ── recoverStuckOrders ────────────────────────────────────────────────────────
