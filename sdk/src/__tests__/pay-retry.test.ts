@@ -167,6 +167,41 @@ describe('payViaContractOWS — retry on dropped Soroban tx', () => {
     expect(buildSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the dropped hash when the retry is rejected', async () => {
+    const { deps, submitSpy } = makeDeps();
+    submitSpy
+      .mockRejectedValueOnce(makeDroppedError('DROPPED_HASH'))
+      .mockRejectedValueOnce(new Error('Soroban sendTransaction error: txBadSeq'));
+
+    const promise = payViaContractOWS(
+      { walletName: 'fake-wallet', payment: makePayment(), paymentAsset: 'xlm' },
+      deps,
+    );
+    void vi.advanceTimersByTimeAsync(10_000);
+    await expect(promise).rejects.toMatchObject({
+      message: 'Soroban sendTransaction error: txBadSeq',
+      txHash: 'DROPPED_HASH',
+      dropped: true,
+    });
+  });
+
+  it('reports the hash of a retry whose outcome is unknown', async () => {
+    const { deps, submitSpy } = makeDeps();
+    submitSpy
+      .mockRejectedValueOnce(makeDroppedError('DROPPED_HASH'))
+      .mockRejectedValueOnce(Object.assign(new Error('behind'), { txHash: 'UNKNOWN_HASH' }));
+
+    const promise = payViaContractOWS(
+      { walletName: 'fake-wallet', payment: makePayment(), paymentAsset: 'xlm' },
+      deps,
+    );
+    void vi.advanceTimersByTimeAsync(10_000);
+    const err = await promise.catch((e: unknown) => e);
+    expect(err).toMatchObject({ txHash: 'UNKNOWN_HASH' });
+    expect(err).not.toHaveProperty('dropped');
+    expect(submitSpy).toHaveBeenCalledTimes(2);
+  });
+
   it('does NOT retry on a txHash-attached-but-not-dropped error', async () => {
     const { deps, submitSpy } = makeDeps();
     // Horizon-unreachable case: hash attached, dropped flag NOT set.

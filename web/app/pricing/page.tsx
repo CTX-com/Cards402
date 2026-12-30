@@ -37,7 +37,7 @@ const FEE_ROWS = [
   {
     label: 'Order cancellation',
     value: '$0.00',
-    note: 'Unpaid orders expire after 2 hours. No funds taken, no fee.',
+    note: 'Orders with no payment credited expire after 2 hours, with no fee. If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
     highlight: true,
   },
   {

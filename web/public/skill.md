@@ -119,6 +119,19 @@ const card = await purchaseCardOWS({
 // { number: '4111 2345 6789 0123', cvv: '847', expiry: '12/27', brand: 'Visa' }
 ```
 
+If the command is interrupted or fails, **do not buy again**. The order
+id is printed to stderr as soon as the order exists. Finish it with:
+
+```bash
+npx -y cards402@latest purchase --resume <order-id>
+```
+
+This pays only if no payment was taken, otherwise it waits for the card.
+If the order awaits the owner's approval, run it once they have approved.
+From TypeScript, catch `ResumableError` and pass its `orderId`, `txHash`,
+`phase`, `txExpiresAt` and `mayBePaid` back as `resume`; the original
+error is in `cause`.
+
 The `card.number` is a real PAN. Treat it like any credit card — never log it
 in plaintext, never post it to a third-party service unless that's the
 intended purpose of the purchase, and never share it with a user without

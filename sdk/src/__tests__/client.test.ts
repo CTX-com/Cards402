@@ -238,6 +238,10 @@ describe('Cards402Client.waitForCard', () => {
       .catch((e) => e);
     expect(err).toBeInstanceOf(OrderFailedError);
     expect(err.message).toContain('expired');
+    expect(err.message).toContain('contact support@cards402.com');
+    expect(err.message).toContain('do not buy again');
+    expect(err.message).not.toMatch(/no funds/i);
+    expect(err.mayBePaid).toBe(true);
   });
 
   it('throws WaitTimeoutError after deadline', async () => {

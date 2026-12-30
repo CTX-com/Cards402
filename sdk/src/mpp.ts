@@ -11,6 +11,7 @@
 // fee-retry logic, and on-chain confirmation all come for free.
 
 import type { PaymentInstructions, CardDetails } from './client';
+import { MppRedeemError, mppAuthorization } from './errors';
 import { payViaContractOWS, type PayViaContractOwsDeps } from './ows';
 
 export interface MppChargeOpts {
@@ -99,6 +100,13 @@ interface MppChallengeBody {
 const DEFAULT_POLL_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 1_000;
 
+/** The server reported a final failure, so there is nothing left to redeem. */
+class FulfillmentFailed extends Error {}
+
+/**
+ * Pay an MPP challenge and collect the card. If the payment was sent, or might
+ * have been, and the card was not collected, throws an MppRedeemError.
+ */
 export async function mppCharge(opts: MppChargeOpts): Promise<MppChargeResult> {
   const url = resolveUrl(opts);
   const fetchImpl: typeof fetch = opts._deps?.fetch ?? fetch;
@@ -146,6 +154,18 @@ export async function mppCharge(opts: MppChargeOpts): Promise<MppChargeResult> {
     ...(paymentAsset === 'xlm' && { xlm: { amount: method.amount } }),
   };
 
+  let receiptUrl: string | undefined;
+  const redeemError = (err: unknown, txHash: string) =>
+    new MppRedeemError(
+      err instanceof Error ? err.message : String(err),
+      url,
+      challenge.challenge_id,
+      txHash,
+      receiptUrl,
+      err,
+      challenge.expires_at,
+    );
+
   const txHash = await payFn(
     {
       walletName: opts.walletName,
@@ -157,57 +177,76 @@ export async function mppCharge(opts: MppChargeOpts): Promise<MppChargeResult> {
       sorobanRpcUrl: opts.sorobanRpcUrl,
     },
     opts._deps?.payViaContractOwsDeps ?? {},
-  );
-
-  // ── Step 4: retry the resource with Authorization: Payment. ─────────
-  const authHeader = `Payment scheme="stellar", challenge="${challenge.challenge_id}", tx_hash="${txHash}"`;
-  const retryRes = await fetchImpl(url, {
-    method: 'GET',
-    headers: { Authorization: authHeader },
+  ).catch((err: Error & { txHash?: string; dropped?: boolean }) => {
+    if (err.dropped) {
+      throw new Error(`mppCharge: no payment was taken: ${err.message}`, { cause: err });
+    }
+    throw err.txHash ? redeemError(err, err.txHash) : err;
   });
 
-  if (retryRes.status === 200) {
-    const body = (await retryRes.json()) as {
-      card: CardDetails;
-      order_id: string;
-      challenge_id: string;
-      tx_hash: string;
-    };
-    return {
-      card: body.card,
-      orderId: body.order_id,
-      challengeId: body.challenge_id,
-      txHash: body.tx_hash,
-      delivery: 'sync',
-    };
-  }
-
-  if (retryRes.status === 202) {
-    const body = (await retryRes.json()) as {
-      receipt_id: string;
-      order_id: string;
-      poll_url: string;
-    };
-    const pollUrl = resolvePollUrl(url, body.poll_url);
-    const final = await pollReceipt({
-      url: pollUrl,
-      fetchImpl,
-      sleep,
-      timeoutMs: opts.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS,
+  // ── Step 4: retry the resource with Authorization: Payment. ─────────
+  try {
+    const retryRes = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: mppAuthorization(challenge.challenge_id, txHash) },
     });
-    return {
-      card: final.card,
-      orderId: body.order_id,
-      challengeId: challenge.challenge_id,
-      txHash,
-      receiptUrl: pollUrl,
-      delivery: 'async',
-    };
-  }
 
-  throw new Error(
-    `mppCharge: unexpected retry status ${retryRes.status}. Body: ${await safeText(retryRes)}`,
-  );
+    if (retryRes.status === 200) {
+      const body = (await retryRes.json()) as {
+        card: CardDetails;
+        order_id: string;
+        challenge_id: string;
+        tx_hash: string;
+      };
+      return {
+        card: body.card,
+        orderId: body.order_id,
+        challengeId: body.challenge_id,
+        txHash: body.tx_hash,
+        delivery: 'sync',
+      };
+    }
+
+    if (retryRes.status === 202) {
+      const body = (await retryRes.json()) as {
+        receipt_id: string;
+        order_id: string;
+        poll_url: string;
+      };
+      receiptUrl = resolvePollUrl(url, body.poll_url);
+      const final = await pollReceipt({
+        url: receiptUrl,
+        fetchImpl,
+        sleep,
+        timeoutMs: opts.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS,
+      });
+      return {
+        card: final.card,
+        orderId: body.order_id,
+        challengeId: challenge.challenge_id,
+        txHash,
+        receiptUrl,
+        delivery: 'async',
+      };
+    }
+
+    const text = await safeText(retryRes);
+    const message = `mppCharge: unexpected retry status ${retryRes.status}. Body: ${text}`;
+    throw finalFailure(retryRes.status, text) ? new FulfillmentFailed(message) : new Error(message);
+  } catch (err) {
+    throw err instanceof FulfillmentFailed ? err : redeemError(err, txHash);
+  }
+}
+
+/** The failure message, if this is the server's own final answer and not a proxy's 502. */
+function finalFailure(status: number, text: string): string | undefined {
+  if (status !== 502) return undefined;
+  try {
+    const body = JSON.parse(text) as { state?: string; message?: string };
+    return body.state === 'failed' ? (body.message ?? 'unknown reason') : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function pollReceipt({
@@ -232,13 +271,10 @@ async function pollReceipt({
       await sleep(POLL_INTERVAL_MS);
       continue;
     }
-    if (res.status === 502) {
-      const body = (await res.json().catch(() => ({}))) as { message?: string };
-      throw new Error(`mppCharge: fulfillment failed — ${body.message ?? 'unknown reason'}`);
-    }
-    throw new Error(
-      `mppCharge: unexpected receipt status ${res.status}. Body: ${await safeText(res)}`,
-    );
+    const text = await safeText(res);
+    const failure = finalFailure(res.status, text);
+    if (failure) throw new FulfillmentFailed(`mppCharge: fulfillment failed — ${failure}`);
+    throw new Error(`mppCharge: unexpected receipt status ${res.status}. Body: ${text}`);
   }
   throw new Error(`mppCharge: timed out polling receipt URL after ${timeoutMs}ms`);
 }

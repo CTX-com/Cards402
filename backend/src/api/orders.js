@@ -787,7 +787,8 @@ function buildOrderResponse(order) {
   }
 
   if (order.status === 'expired') {
-    response.note = 'Payment window expired. No funds were taken.';
+    response.note =
+      'Payment window expired. No payment was credited. If you sent one, contact support@cards402.com with the order id and transaction hash.';
   }
 
   if (order.status === 'rejected') {

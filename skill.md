@@ -99,6 +99,19 @@ and wallet name, so you do not need to pass either. The command:
 4. Returns when the card is ready (~30–60s)
 5. Prints the card number, CVV, and expiry to stdout
 
+If the command is interrupted or fails, **do not buy again**. The order
+id is printed to stderr as soon as the order exists. Finish it with:
+
+```bash
+npx -y cards402@latest purchase --resume <order-id>
+```
+
+This pays only if no payment was taken, otherwise it waits for the card.
+If the order awaits the owner's approval, run it once they have approved.
+From TypeScript, catch `ResumableError` and pass its `orderId`, `txHash`,
+`phase`, `txExpiresAt` and `mayBePaid` back as `resume`; the original
+error is in `cause`.
+
 **Treat the output as secrets.** Save the PAN/CVV/expiry to a
 secrets store immediately. Do not log them, do not echo them back
 into chat transcripts, and do not send them to observability

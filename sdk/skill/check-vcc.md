@@ -27,7 +27,7 @@ When invoked with an order ID:
    - `ready` — card is ready (display card details)
    - `failed` — order failed (show `order.error`; mention refund if applicable)
    - `refunded` — refund sent (show `order.refund.stellar_txid`)
-   - `expired` — payment window expired, no funds taken
+   - `expired` — no payment was credited within 2 hours of the order becoming payable. If one was sent, contact support with the order id and tx hash; do not buy again
 
 4. If `phase === 'ready'`, display card details:
 

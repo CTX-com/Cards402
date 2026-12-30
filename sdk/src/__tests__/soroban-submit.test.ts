@@ -13,15 +13,16 @@
 //   - FAILED  from getTransaction           → throws WITHOUT txHash
 //   - NOT_FOUND loop + Horizon 2xx success  → returns hash, no throw
 //   - NOT_FOUND loop + Horizon 2xx failure  → throws WITHOUT txHash
-//   - NOT_FOUND loop + Horizon 404          → throws WITHOUT txHash
+//   - NOT_FOUND loop + Horizon 404, tx expired → throws WITH txHash + dropped
+//   - NOT_FOUND loop + Horizon 404, not yet    → throws WITH txHash
 //   - NOT_FOUND loop + Horizon unreachable  → throws WITH    txHash
 //
-// Only the last case should allow purchaseCardOWS to fall through to
+// Only the last two cases should allow purchaseCardOWS to fall through to
 // waitForCard. Every other case must propagate the error.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { submitSorobanTx } from '../soroban';
-import type { Transaction } from '@stellar/stellar-sdk';
+import { buildContractPaymentTx, lookUpTx, submitSorobanTx } from '../soroban';
+import { Account, Networks, rpc, type Transaction } from '@stellar/stellar-sdk';
 
 // Minimal mock Transaction — submitSorobanTx only passes it through to
 // server.sendTransaction, which our mock doesn't care about.
@@ -46,6 +47,14 @@ function makeServer(getResponses: Array<{ status: string } | Error>): MockServer
   });
   return server;
 }
+
+/** Horizon whose latest ledger closed at `closedAt` and that answers a tx lookup with `status`. */
+const horizon = (closedAt: number, status: number) =>
+  vi.fn(async (url: string) =>
+    url.endsWith('/')
+      ? Response.json({ history_latest_ledger_closed_at: new Date(closedAt * 1000).toISOString() })
+      : new Response('{}', { status }),
+  ) as unknown as typeof fetch;
 
 // Fake fetch for the Horizon-last-resort check. Each test installs the
 // behaviour it wants.
@@ -150,31 +159,34 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     expect(res.error!.txHash).toBeUndefined();
   });
 
-  it('throws WITH txHash AND dropped=true when Horizon 404s (provably dropped)', async () => {
-    // Contract changed in the retry-loop work: the 404 case now
-    // carries BOTH the tx hash AND a structured `dropped: true`
-    // marker so payViaContractOWS's retry loop can distinguish
-    // "safe to resubmit with same sequence" from "on-chain failure"
-    // (same sequence would fail tx_bad_seq) and from "pending"
-    // (same sequence might race). Without the marker, the retry
-    // layer couldn't reliably decide whether to rebuild.
-    //
-    // purchaseCardOWS still treats dropped=true as 'unpaid' (does
-    // NOT fall through to waitForCard) so the user doesn't hang on
-    // a card that will never come — see ows.ts outer catch.
+  // A 404 alone proves nothing: Horizon may lag behind the ledger that holds the tx.
+  it.each([
+    ['past the expiry and the margin', 1016, true],
+    ['within the margin', 1015, undefined],
+    ['at the expiry', 1000, undefined],
+    ['before the expiry', 999, undefined],
+  ])('on a 404 with the latest ledger %s, dropped is %s', async (_n, closedAt, dropped) => {
     const server = makeServer([{ status: 'NOT_FOUND' }]);
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 404,
-      json: async () => ({}),
-    });
-    const res = await runAndSettle(
-      submitSorobanTx(mockTx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
+    global.fetch = horizon(closedAt, 404);
+    const tx = { timeBounds: { minTime: '0', maxTime: '1000' } } as unknown as Transaction;
+    const { error } = await runAndSettle(
+      submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
     );
-    expect(res.error).toBeDefined();
-    expect(res.error!.message).toContain('never applied on the ledger');
-    expect(res.error!.txHash).toBe('HASH_ABC');
-    expect((res.error as Error & { dropped?: boolean }).dropped).toBe(true);
+    expect(error!.txHash).toBe('HASH_ABC');
+    expect((error as Error & { dropped?: boolean }).dropped).toBe(dropped);
+  });
+
+  it('can still prove a drop at the end of the poll when Horizon is one ledger behind', async () => {
+    const server = makeServer([{ status: 'NOT_FOUND' }]);
+    global.fetch = vi.fn((url: string) =>
+      horizon(Date.now() / 1000 - 6, 404)(url),
+    ) as unknown as typeof fetch;
+    const maxTime = String(Math.floor(Date.now() / 1000) + 90);
+    const tx = { timeBounds: { minTime: '0', maxTime } } as unknown as Transaction;
+    const { error } = await runAndSettle(
+      submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
+    );
+    expect(error).toMatchObject({ txHash: 'HASH_ABC', dropped: true });
   });
 
   it('throws WITH txHash when Horizon is unreachable (network error)', async () => {
@@ -188,4 +200,82 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     // This is the ONLY case where we want the fall-through to waitForCard.
     expect(res.error!.txHash).toBe('HASH_ABC');
   });
+});
+
+describe('lookUpTx', () => {
+  it('reads the ledger clock before the tx, so that a tx ingested in between is found', async () => {
+    global.fetch = horizon(1016, 404);
+    expect(await lookUpTx('H', 'https://h', 1000)).toBe('absent');
+    expect(vi.mocked(global.fetch).mock.calls.map(([url]) => url)).toEqual([
+      'https://h/',
+      'https://h/transactions/H',
+    ]);
+  });
+
+  it.each([
+    ['a 404 without an expiry', 1016, 404, undefined],
+    ['a server error', 1016, 500, 1000],
+  ])('cannot tell from %s', async (_n, closedAt, status, expiresAt) => {
+    global.fetch = horizon(closedAt, status);
+    expect(await lookUpTx('H', 'https://h', expiresAt)).toBe('unknown');
+  });
+});
+
+describe('submitSorobanTx — lost send responses', () => {
+  const HASH = 'ab'.repeat(32);
+  const tx = { hash: () => Buffer.from(HASH, 'hex') } as unknown as Transaction;
+  const submit = (server: MockServer) =>
+    runAndSettle(submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]));
+
+  it('finds a payment that landed although every send lost its response', async () => {
+    const server = makeServer([{ status: 'SUCCESS' }]);
+    server.sendTransaction.mockRejectedValue(new Error('socket hang up'));
+    expect((await submit(server)).value).toBe(HASH);
+  });
+
+  it('does not trust a rejection that follows a lost response', async () => {
+    const server = makeServer([{ status: 'SUCCESS' }]);
+    server.sendTransaction
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValue({ status: 'ERROR', hash: HASH });
+    expect((await submit(server)).value).toBe(HASH);
+  });
+
+  it('keeps the hash when the outcome cannot be found out', async () => {
+    const server = makeServer([new Error('rpc down')]);
+    server.sendTransaction.mockRejectedValue(new Error('rpc down'));
+    global.fetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+    expect((await submit(server)).error).toMatchObject({ txHash: HASH });
+  });
+
+  it('still throws a plain rejection without a hash when nothing was lost', async () => {
+    const server = makeServer([]);
+    server.sendTransaction.mockResolvedValue({ status: 'ERROR', hash: HASH });
+    const { error } = await submit(server);
+    expect(error!.message).toContain('sendTransaction error');
+    expect(error!.txHash).toBeUndefined();
+  });
+});
+
+it('the expiry of a payment tx and the 15s margin fit inside the 120s poll', async () => {
+  const from = 'GA3LSASMTRHWUKOUJ4VXQS6NT2S5GUHZO76MW2CZUQUWC7LSXQROAMGU';
+  vi.spyOn(rpc.Server.prototype, 'getAccount').mockResolvedValue(new Account(from, '1'));
+  const simulate = vi
+    .spyOn(rpc.Server.prototype, 'simulateTransaction')
+    .mockRejectedValue(new Error('stop here'));
+  await expect(
+    buildContractPaymentTx({
+      contractId: 'CB2JZVAJYFJZV4FMVTE2QCSF7EZKQ6SQB44JKON24WHZPRO43HRKUSA3',
+      fn: 'pay_xlm',
+      fromPublicKey: from,
+      amountStroops: 1n,
+      orderId: 'o',
+      networkPassphrase: Networks.TESTNET,
+    }),
+  ).rejects.toThrow('stop here');
+  const { maxTime } = (simulate.mock.calls[0]![0] as Transaction).timeBounds!;
+  const secondsLeft = Number(maxTime) - Date.now() / 1000;
+  expect(secondsLeft).toBeGreaterThan(60);
+  expect(secondsLeft + 15).toBeLessThan(120);
+  vi.restoreAllMocks();
 });

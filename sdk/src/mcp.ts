@@ -5,14 +5,16 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
 import {
-  createOWSWallet,
-  getOWSPublicKey,
-  getOWSBalance,
-  addUsdcTrustlineOWS,
-  purchaseCardOWS,
-} from './ows';
+  clearOrder,
+  loadSavedOrder,
+  purchaseAndSave,
+  reviewSavedOrder,
+  walletHint,
+} from './commands/purchase';
 import { Cards402Client } from './client';
+import { ResumableError, failureReason } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
 // The `with { type: 'json' }` import lets tsc emit a real assertion and
 // bun/node24 load it as JSON.
@@ -102,7 +104,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+const expiredNote = ({ orderId, txHash }: { orderId: string; txHash?: string }) =>
+  `The payment window of order ${orderId} expired, but a payment may have been taken${txHash ? ` (tx: ${txHash})` : ''}. ` +
+  `Do not pay again; contact support@cards402.com with the order id${txHash ? ' and this hash' : ''}.`;
+
+const resumeCommand = (orderId: string) =>
+  "Finish it from a shell that has this server's CARDS402_* and OWS_* environment variables:\n" +
+  `  npx -y cards402@latest purchase --resume ${orderId}`;
+
+server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   const { name, arguments: args } = request.params;
 
   if (name === 'setup_wallet') {
@@ -504,15 +514,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     try {
-      const card = await purchaseCardOWS({
-        apiKey: API_KEY,
-        walletName: OWS_WALLET_NAME,
-        amountUsdc: amount_usdc,
-        paymentAsset: payment_asset,
-        passphrase: OWS_WALLET_PASSPHRASE,
-        vaultPath: OWS_VAULT_PATH,
-        baseUrl: BASE_URL,
-      });
+      const card = await purchaseAndSave(
+        {
+          apiKey: API_KEY,
+          walletName: OWS_WALLET_NAME,
+          amountUsdc: amount_usdc,
+          passphrase: OWS_WALLET_PASSPHRASE,
+          passphraseEnv: OWS_WALLET_PASSPHRASE ? 'OWS_WALLET_PASSPHRASE' : undefined,
+          vaultPath: OWS_VAULT_PATH,
+          baseUrl: BASE_URL,
+        },
+        payment_asset,
+        signal,
+      );
 
       return {
         content: [
@@ -542,8 +556,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : err instanceof Error
             ? err.message.slice(0, 200)
             : 'Purchase failed';
+      const nextStep = !(err instanceof ResumableError)
+        ? ''
+        : `\n\nOrder ID: ${err.orderId}\n` +
+          (err.mayBePaid
+            ? 'Call check_order with this order_id to follow the order and collect the card.'
+            : loadSavedOrder(err.orderId)
+              ? 'There is nothing to collect yet, and no need for a new order. ' +
+                `${resumeCommand(err.orderId)}\n${walletHint(err)}`
+              : 'There is nothing to collect, and the order could not be saved to finish it later. It is safe to buy again.');
       return {
-        content: [{ type: 'text', text: `Error purchasing card: ${message}` }],
+        content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
         isError: true,
       };
     }
@@ -579,15 +602,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         lines.push(`  CVV:    ${order.card.cvv}`);
         lines.push(`  Expiry: ${order.card.expiry}`);
         lines.push(`  Brand:  ${order.card.brand ?? 'Visa'}`);
+        if (!signal.aborted) clearOrder(order_id);
       }
       if (order.error) {
         lines.push('');
-        lines.push(`Error: ${order.error}`);
+        lines.push(`Error: ${failureReason(order)}`);
       }
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);
       }
-      if (order.note) {
+      const txHash = loadSavedOrder(order_id)?.txHash;
+      if (txHash && ['failed', 'refunded', 'rejected'].includes(order.phase)) {
+        lines.push(`Payment tx: ${txHash}`);
+      }
+      const saved = await reviewSavedOrder(order_id, order.phase, signal);
+      if (saved?.expired) {
+        lines.push(`Note: ${expiredNote(saved)}`);
+      } else if (order.phase === 'awaiting_payment' && saved?.mayBePaid === false) {
+        lines.push(`Note: No payment was taken for this order. ${resumeCommand(order_id)}`);
+      } else if (order.phase === 'expired') {
+        // Not order.note: older backends say there that no funds were taken.
+        lines.push(
+          'Note: Payment window expired. No payment was credited. If you sent one, contact support@cards402.com with the order id and transaction hash.',
+        );
+      } else if (order.note) {
         lines.push(`Note: ${order.note}`);
       }
       return {

@@ -40,6 +40,7 @@ export type {
   PayViaContractOwsOpts,
   PayVCCOwsOpts,
   PurchaseCardOwsOpts,
+  PurchaseProgress,
   OnboardAgentOpts,
   OnboardAgentResult,
 } from './ows';
@@ -55,6 +56,7 @@ export {
   OrderFailedError,
   WaitTimeoutError,
   ResumableError,
+  MppRedeemError,
 } from './errors';
 
 export { InsufficientFeeError } from './soroban';

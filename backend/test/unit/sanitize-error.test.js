@@ -152,6 +152,9 @@ describe('sanitize — recognised errors', () => {
     const out = sanitize('order expired before payment');
     assert.equal(out.code, 'payment_expired');
     assert.equal(out.retryable, false);
+    // The order may have been paid, so the message must not say otherwise.
+    assert.doesNotMatch(out.message, /no (funds|payment)/i);
+    assert.match(out.message, /order id and transaction hash/);
   });
 });
 

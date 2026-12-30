@@ -41,17 +41,16 @@ export class SpendLimitError extends Cards402Error {
   }
 }
 
-/**
- * Rate limit hit. The backend returns `rate_limit_exceeded` for two
- * different limits — 60 orders/hour on POST /v1/orders, and 10
- * requests/second (600/minute) on GET /v1/orders/:id status polling.
- * Which one fired is in the server's `message` field, not in the
- * error code, so we forward the message verbatim instead of hardcoding
- * the wrong explanation.
- */
+/** Rate limit hit. `code` is the backend's 429 code; `message` says which limit fired. */
 export class RateLimitError extends Cards402Error {
-  constructor(message = 'Rate limit exceeded. Back off and retry.') {
-    super(message, 'rate_limit_exceeded', 429);
+  constructor(
+    message = 'Rate limit exceeded. Back off and retry.',
+    code:
+      | 'rate_limit_exceeded'
+      | 'too_many_failed_auth_attempts'
+      | 'too_many_requests' = 'rate_limit_exceeded',
+  ) {
+    super(message, code, 429);
     this.name = 'RateLimitError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
@@ -107,20 +106,45 @@ export class AuthError extends Cards402Error {
   }
 }
 
-/** Order failed during fulfillment. A refund may be in progress. */
+/** The client's reason for an order whose payment window closed. */
+export const EXPIRED_REASON = 'the payment window expired before a payment was credited';
+
+/**
+ * Why the server says an order failed. Stored errors can say that no funds were taken for an order
+ * that was paid; that is only certain when the owner rejected it.
+ */
+export function failureReason({ phase, error }: { phase: string; error?: string }): string {
+  if (!error || phase === 'rejected') return error || phase;
+  return error.replace(
+    'No funds were taken.',
+    'If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
+  );
+}
+
+/**
+ * Order failed during fulfillment. A refund may be in progress. `mayBePaid` is true when the order
+ * expired although a payment was or may have been taken; `txHash` is that payment, if known.
+ */
 export class OrderFailedError extends Cards402Error {
   constructor(
     public readonly orderId: string,
     reason: string,
     public readonly refund?: { stellar_txid: string },
+    public readonly txHash?: string,
+    public readonly mayBePaid = !!txHash,
   ) {
     const refundNote = refund
       ? ` Your payment is being refunded (txid: ${refund.stellar_txid}).`
-      : ' A refund will be processed if payment was received.';
+      : txHash
+        ? ` A payment was or may have been taken (tx: ${txHash}). Do not pay again; contact support@cards402.com with the order id and this hash.`
+        : mayBePaid
+          ? ' If a payment was sent for it, do not buy again; contact support@cards402.com with the order id.'
+          : ' A refund will be processed if payment was received.';
     super(`Order ${orderId} failed: ${reason}.${refundNote}`, 'order_failed', 200, {
       orderId,
       reason,
       refund,
+      txHash,
     });
     this.name = 'OrderFailedError';
     Object.setPrototypeOf(this, new.target.prototype);
@@ -128,37 +152,86 @@ export class OrderFailedError extends Cards402Error {
 }
 
 /**
- * Thrown by purchaseCardOWS when the order was created (and possibly paid)
- * but the flow couldn't finish — e.g. Soroban RPC finalization timed out,
- * or waitForCard hit its deadline. Always carries the orderId so the caller
- * can resume via `cards402 purchase --resume <order-id>` without minting a
- * new order (which would strand the original one until it expires).
+ * Thrown by purchaseCardOWS and purchaseCard when the order exists but the
+ * flow couldn't finish and the outcome isn't final. Pass `{ orderId, txHash,
+ * phase, txExpiresAt, mayBePaid }` back as `resume` instead of buying again.
+ * `cause` is the underlying error.
  *
- * `txHash` is present when the payment was submitted onto the ledger (even
- * if finalization wasn't confirmed client-side) — the backend watcher can
- * still credit the order after the fact.
- *
- * `phase: 'paid'` means payViaContractOWS returned successfully, so resume
- * should skip straight to waitForCard. `phase: 'unpaid'` means the payment
- * never went out and resume may need to retry the Soroban submit.
+ * `phase: 'paid'` means the payment was confirmed, or a resume was given no
+ * phase; resuming only waits. With `phase: 'unpaid'` resuming pays if
+ * `mayBePaid` is false, or once the ledger shows that `txHash` took no payment
+ * and no longer can.
  */
 export class ResumableError extends Cards402Error {
+  /** False only when it is known that no payment was taken. */
+  public readonly mayBePaid: boolean;
+  /** Unix seconds after which `txHash` can no longer land. */
+  public readonly txExpiresAt?: number;
+
   constructor(
     public readonly orderId: string,
     reason: string,
     public readonly phase: 'unpaid' | 'paid',
     public readonly txHash?: string,
     public readonly cause?: unknown,
+    { txExpiresAt, mayBePaid = true }: { txExpiresAt?: number; mayBePaid?: boolean } = {},
   ) {
     const hashNote = txHash ? ` (tx: ${txHash})` : '';
     super(
       `Purchase could not finish for order ${orderId}: ${reason}${hashNote}. ` +
-        `Resume with: cards402 purchase --resume ${orderId}`,
+        (mayBePaid
+          ? 'A payment was or may have been sent, so do not pay again or buy another card. '
+          : 'No payment was taken. ') +
+        'To finish it from code, pass the orderId, txHash, phase, txExpiresAt and mayBePaid of this error as `resume`.',
       'resumable',
       0,
-      { orderId, reason, phase, txHash },
+      { orderId, reason, phase, txHash, txExpiresAt, mayBePaid },
     );
+    this.mayBePaid = mayBePaid;
+    this.txExpiresAt = txExpiresAt;
     this.name = 'ResumableError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/** The Authorization header value that redeems a paid MPP challenge. */
+export function mppAuthorization(challengeId: string, txHash: string): string {
+  return `Payment scheme="stellar", challenge="${challengeId}", tx_hash="${txHash}"`;
+}
+
+/**
+ * Thrown by mppCharge when the challenge was paid, or might have been, but the
+ * card was not collected. There is no order id to resume: GET `url` with the
+ * Authorization header from the message before `expiresAt`, or poll
+ * `receiptUrl` when it is known. After that, contact support with `txHash`.
+ */
+export class MppRedeemError extends Cards402Error {
+  constructor(
+    reason: string,
+    public readonly url: string,
+    public readonly challengeId: string,
+    public readonly txHash: string,
+    public readonly receiptUrl?: string,
+    public readonly cause?: unknown,
+    public readonly expiresAt?: string,
+  ) {
+    const tooLate =
+      Date.parse(expiresAt ?? '') <= Date.now() || reason.includes('challenge_expired');
+    const nextStep = tooLate
+      ? (receiptUrl
+          ? `Poll the receipt at ${receiptUrl}. If that fails, `
+          : 'It can no longer be redeemed, so ') +
+        `contact support@cards402.com with the transaction hash ${txHash}`
+      : `Redeem it with GET ${url} and the header Authorization: ${mppAuthorization(challengeId, txHash)}` +
+        (expiresAt ? ` before ${expiresAt}` : '') +
+        (receiptUrl ? `, or poll the receipt at ${receiptUrl}` : '');
+    super(
+      `${reason}. A payment was or may have been sent, so do not pay again. ${nextStep}`,
+      'mpp_not_redeemed',
+      0,
+      { url, challengeId, txHash, receiptUrl, expiresAt },
+    );
+    this.name = 'MppRedeemError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -192,10 +265,10 @@ export function parseApiError(status: number, body: Record<string, unknown>): Ca
     case 'spend_limit_exceeded':
       return new SpendLimitError(String(body.limit ?? '?'), String(body.spent ?? '?'));
     case 'rate_limit_exceeded':
-      // Forward the backend message verbatim — the code is shared
-      // between order-creation and polling rate limits, and the
-      // message is the only way to tell them apart.
-      return new RateLimitError(message);
+    case 'too_many_failed_auth_attempts':
+    case 'too_many_requests':
+      // Several limits share a code, so only the backend's message tells them apart.
+      return new RateLimitError(message, code);
     case 'service_temporarily_unavailable':
       return new ServiceUnavailableError(message);
     case 'price_unavailable':

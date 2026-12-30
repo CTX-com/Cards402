@@ -195,7 +195,7 @@ const RULES = Object.freeze([
     out: Object.freeze({
       code: 'payment_expired',
       message:
-        'The payment window expired before the order could be fulfilled. No funds were taken.',
+        'The payment window expired before the order could be fulfilled. If you sent a payment, contact support@cards402.com with the order id and transaction hash.',
       retryable: false,
     }),
   },

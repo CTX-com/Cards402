@@ -148,7 +148,7 @@ X-Api-Key: cards402_...
 | `failed`            | Fulfillment failed — check `error`; refund queued if possible.                                                                                 |
 | `refunded`          | USDC refunded — check `refund.stellar_txid`.                                                                                                   |
 | `rejected`          | Owner rejected the approval request; `error` contains the decision note.                                                                       |
-| `expired`           | Payment window expired (2 hours); no funds taken.                                                                                              |
+| `expired`           | No payment was credited within 2 hours of the order becoming payable. If you sent one, contact support@cards402.com; do not buy again.         |
 
 ## Order lifecycle
 
@@ -164,7 +164,7 @@ The internal status has more granularity for debugging.
 
 - Poll every 3–5 seconds until `phase` is terminal (`ready`, `failed`, `refunded`, `rejected`, `expired`).
 - `awaiting_approval` can last up to 2 hours — check `expires_at` on the response and back off polling (e.g. every 30s).
-- Set a client-side timeout (5–10 minutes for the payment phase) and handle `WaitTimeoutError` from the SDK.
+- Set a client-side timeout (5–10 minutes for the payment phase) and handle `WaitTimeoutError` from `waitForCard()`, or `ResumableError` from `purchaseCardOWS()`.
 - Use `client.waitForCard(orderId)` from the SDK — it handles terminal phases and timeouts for you.
 
 ## Webhook events
@@ -243,6 +243,14 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 | 429  | `too_many_failed_auth_attempts`   | 60 missing or wrong keys from this IP in 15 min   |
 | 429  | `too_many_requests`               | Another endpoint's own request limit exceeded     |
 | 503  | `service_temporarily_unavailable` | New orders are paused                             |
+
+### After you have paid
+
+If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt, mayBePaid }`. These functions save nothing, so `cards402 purchase --resume <order-id>` is only for orders bought with the CLI or the MCP server. Resuming pays only if `mayBePaid` is false, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
+
+`OrderFailedError` (failed, refunded, rejected, expired) is final. If its `mayBePaid` is true, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com with the order id and the `txHash`, if there is one.
+
+In MCP, follow the error text: `check_order` when the order may be paid, the printed resume command when it is not. `purchase_vcc` buys a new card every time it is called. If a call times out, call `check_order` with the order id if you have one; otherwise look at your orders (`GET /v1/orders`, or `client.listOrders()` in the SDK) before buying again.
 
 ## Idempotency
 

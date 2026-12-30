@@ -144,7 +144,8 @@ export async function buildContractPaymentTx(
     networkPassphrase: opts.networkPassphrase,
   })
     .addOperation(op)
-    .setTimeout(180)
+    // Ends more than EXPIRY_MARGIN_S before submitSorobanTx's 120s poll, so that can prove a drop.
+    .setTimeout(90)
     .build();
 
   const sim = await server.simulateTransaction(raw);
@@ -154,6 +155,75 @@ export async function buildContractPaymentTx(
 
   const prepared = rpc.assembleTransaction(raw, sim).build();
   return { tx: prepared, server };
+}
+
+// Not `txHash`: that marks a payment that may still land.
+function failedOnChain(hash: string, message: string): Error {
+  return Object.assign(new Error(message), { failedTxHash: hash });
+}
+
+/** A signed payment tx: its hash, and the unix seconds after which it can no longer land. */
+export interface SignedTx {
+  txHash: string;
+  txExpiresAt?: number;
+}
+
+function signedTx(tx: Transaction): SignedTx {
+  return {
+    txHash: tx.hash().toString('hex'),
+    txExpiresAt: Number(tx.timeBounds?.maxTime) || undefined,
+  };
+}
+
+/** Let the caller save a signed tx, then refuse to send it if it expired in the meantime. */
+export async function reportSigned(
+  tx: Transaction,
+  onSigned?: (tx: SignedTx) => void | Promise<void>,
+): Promise<void> {
+  if (!onSigned) return;
+  const signed = signedTx(tx);
+  await onSigned(signed);
+  if (signed.txExpiresAt && Date.now() / 1000 >= signed.txExpiresAt) {
+    throw new Error('the payment expired before it could be sent, so it was not sent');
+  }
+}
+
+/** Longest any SDK version's payment tx stays valid (180s), plus room for clock skew. */
+export const MAX_TX_LIFETIME_S = 300;
+
+/** The ledger clock and the tx lookup may be answered by nodes that are a few ledgers apart. */
+const EXPIRY_MARGIN_S = 15;
+
+/**
+ * What Horizon shows for a transaction. `absent` means it can no longer land: Horizon's latest
+ * ledger closed over EXPIRY_MARGIN_S after `expiresAt` (the tx's maxTime, in unix seconds). A bare
+ * 404 is `unknown`.
+ */
+export async function lookUpTx(
+  hash: string,
+  horizonUrl: string,
+  expiresAt?: number,
+): Promise<'landed' | 'failed' | 'absent' | 'unknown'> {
+  const get = (path: string) =>
+    fetch(`${horizonUrl}${path}`, { signal: AbortSignal.timeout(10_000) });
+  try {
+    // Read the clock first: a ledger ingested between the two requests could hold the tx.
+    const closedAt = await get('/')
+      .then((r) => r.json() as Promise<{ history_latest_ledger_closed_at: string }>)
+      .then((root) => Date.parse(root.history_latest_ledger_closed_at) / 1000)
+      .catch(() => NaN);
+    const res = await get(`/transactions/${hash}`);
+    if (res.ok) {
+      const { successful } = (await res.json()) as { successful?: boolean };
+      if (successful === true) return 'landed';
+      if (successful === false) return 'failed';
+    } else if (res.status === 404 && expiresAt && closedAt > expiresAt + EXPIRY_MARGIN_S) {
+      return 'absent';
+    }
+  } catch {
+    /* unreachable */
+  }
+  return 'unknown';
 }
 
 /**
@@ -180,14 +250,14 @@ export async function submitSorobanTx(
   // sendTransaction is idempotent for the same envelope. Three cases we
   // retry explicitly:
   //   - TRY_AGAIN_LATER: RPC is congested, re-send after a short wait
-  //   - thrown network error (fetch/DNS/TCP): the request never reached
-  //     the RPC, safe to retry
+  //   - thrown network error (fetch/DNS/TCP): the RPC may or may not have
+  //     the envelope; re-sending the same one is safe
   //   - DUPLICATE is treated as "already in flight" — fall through to
   //     the polling loop below instead of looping forever
   // Up to 5 total attempts with 1.5s spacing covers typical RPC drops.
   const MAX_SEND_ATTEMPTS = 5;
   let send: Awaited<ReturnType<typeof server.sendTransaction>> | undefined;
-  let sendErr: unknown;
+  let responseLost = false;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++) {
     try {
       send = await server.sendTransaction(tx);
@@ -197,7 +267,7 @@ export async function submitSorobanTx(
           continue;
         }
         throw new Error(
-          `Soroban network congested — sendTransaction returned TRY_AGAIN_LATER after ${MAX_SEND_ATTEMPTS} attempts. Retry the purchase in a minute.`,
+          `Soroban network congested — sendTransaction returned TRY_AGAIN_LATER after ${MAX_SEND_ATTEMPTS} attempts. Try again in a minute.`,
         );
       }
       if (send.status === 'ERROR') {
@@ -220,7 +290,6 @@ export async function submitSorobanTx(
       // out of the retry loop and poll for finalization.
       break;
     } catch (err) {
-      sendErr = err;
       // If the thrown error is structured (TRY_AGAIN_LATER, ERROR) let it
       // propagate directly. Otherwise assume it was a transient network
       // failure and retry.
@@ -230,21 +299,16 @@ export async function submitSorobanTx(
           (err.message.startsWith('Soroban network congested') ||
             err.message.startsWith('Soroban sendTransaction error')))
       ) {
+        // If an earlier send lost its response, that copy may have been accepted: poll for it.
+        if (responseLost) break;
         throw err;
       }
-      if (attempt >= MAX_SEND_ATTEMPTS - 1) {
-        throw new Error(
-          `Soroban sendTransaction failed after ${MAX_SEND_ATTEMPTS} attempts: ${(err as Error)?.message ?? String(err)}`,
-        );
-      }
+      responseLost = true;
+      if (attempt >= MAX_SEND_ATTEMPTS - 1) break;
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
-  if (!send) {
-    throw new Error(
-      `Soroban sendTransaction produced no result: ${(sendErr as Error)?.message ?? 'unknown error'}`,
-    );
-  }
+  const hash = send?.hash ?? tx.hash().toString('hex');
 
   // Poll for finalization. 120s deadline (was 60s) so we don't bail on
   // mainnet RPC under modest backpressure. Each poll is cheap; the cost
@@ -262,50 +326,30 @@ export async function submitSorobanTx(
   //   - Any throw whose message starts with "Soroban transaction " is
   //     one of OUR OWN terminal throws; the catch re-raises it out of
   //     the while loop unchanged.
-  //   - A `txHash` is only attached to the final timeout error when we
-  //     genuinely believe the tx MAY still land on the ledger later
-  //     (Horizon unreachable). In every other terminal state — tx
-  //     applied and failed, or Horizon confirms the tx never made a
-  //     ledger — we throw a plain Error, which purchaseCardOWS will
-  //     propagate to the caller instead of entering waitForCard.
+  //   - `txHash` without `dropped` is only attached when the tx MAY still
+  //     land, which sends purchaseCardOWS on to waitForCard.
   const POLL_DEADLINE_MS = 120_000;
   const deadline = Date.now() + POLL_DEADLINE_MS;
   while (Date.now() < deadline) {
     try {
-      const status = await server.getTransaction(send.hash);
-      if (status.status === 'SUCCESS') return send.hash;
+      const status = await server.getTransaction(hash);
+      if (status.status === 'SUCCESS') return hash;
       if (status.status === 'FAILED') {
-        throw new Error(`Soroban transaction ${send.hash} failed on-chain`);
+        throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain`);
       }
       // NOT_FOUND (or any transient non-terminal status): keep polling.
     } catch (pollErr: unknown) {
       // Re-raise our own terminal throws so they escape the loop.
-      if (
-        pollErr instanceof Error &&
-        pollErr.message.startsWith(`Soroban transaction ${send.hash}`)
-      ) {
+      if (pollErr instanceof Error && pollErr.message.startsWith(`Soroban transaction ${hash}`)) {
         throw pollErr;
       }
       // "Bad union switch" = XDR version mismatch between SDK and RPC.
       // The TX was accepted by sendTransaction; confirm via Horizon instead.
       if (String((pollErr as Error)?.message || '').includes('Bad union switch')) {
-        try {
-          const horizonResp = await fetch(`${horizonUrl}/transactions/${send.hash}`);
-          if (horizonResp.ok) {
-            const horizonData = (await horizonResp.json()) as { successful: boolean };
-            if (horizonData.successful) return send.hash;
-            // Horizon can see it and it failed — terminal, no recovery.
-            throw new Error(`Soroban transaction ${send.hash} failed on-chain (Horizon)`);
-          }
-        } catch (horizonErr) {
-          // Re-raise our own terminal Horizon throws
-          if (
-            horizonErr instanceof Error &&
-            horizonErr.message.startsWith(`Soroban transaction ${send.hash}`)
-          ) {
-            throw horizonErr;
-          }
-          /* Horizon unreachable — keep polling Soroban RPC */
+        const outcome = await lookUpTx(hash, horizonUrl);
+        if (outcome === 'landed') return hash;
+        if (outcome === 'failed') {
+          throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain (Horizon)`);
         }
       }
       // Any other poll-layer error: treat as transient, keep polling.
@@ -313,65 +357,32 @@ export async function submitSorobanTx(
     await new Promise((r) => setTimeout(r, 2000));
   }
 
-  // Deadline reached without a terminal status. Before giving up, ask
-  // Horizon what actually happened to the tx — it's the authoritative
-  // record of what hit a ledger, independent of Soroban RPC's state.
-  try {
-    const horizonResp = await fetch(`${horizonUrl}/transactions/${send.hash}`);
-    if (horizonResp.ok) {
-      const horizonData = (await horizonResp.json()) as { successful: boolean };
-      if (horizonData.successful) return send.hash;
-      // Tx landed and failed. No recovery path — throw without txHash
-      // so the caller propagates the error instead of waiting on a card
-      // that will never come.
-      throw new Error(
-        `Soroban transaction ${send.hash} applied on-chain but failed — no card will be credited. Retry the purchase.`,
-      );
-    }
-    if (horizonResp.status === 404) {
-      // Tx was accepted by Soroban RPC (we have a hash) but it never
-      // made it into a ledger on Horizon. This is the "network rejected
-      // at apply time" case — e.g., source account sequence drifted,
-      // host function errored before any effects landed. It is NOT
-      // going to "eventually land".
-      //
-      // Attach both txHash and a structured `dropped: true` marker.
-      // payViaContractOWS's retry loop uses the marker to decide whether
-      // to resubmit with the same sequence (guaranteeing mutual
-      // exclusion). Without the marker, the retry layer can't
-      // distinguish this case from "on-chain failure" (where retrying
-      // would be incorrect because the sequence was consumed by the
-      // failed tx).
-      const droppedErr = new Error(
-        `Soroban transaction ${send.hash} was accepted by the RPC but never applied on the ledger within ${POLL_DEADLINE_MS / 1000}s — the network rejected it pre-apply. Retry the purchase.`,
-      ) as Error & { txHash: string; dropped: true };
-      droppedErr.txHash = send.hash;
-      droppedErr.dropped = true;
-      throw droppedErr;
-    }
-  } catch (horizonErr) {
-    // Re-raise our own terminal Horizon throws; swallow network errors.
-    if (
-      horizonErr instanceof Error &&
-      horizonErr.message.startsWith(`Soroban transaction ${send.hash}`)
-    ) {
-      throw horizonErr;
-    }
-    /* Horizon itself is unreachable — fall through to the timeout
-       error below, where we attach txHash as a last-resort safety net.
-       The watcher may still credit the order if the tx eventually
-       lands and Horizon comes back up. */
+  // Deadline reached without a terminal status. Horizon is the authoritative record of what hit a
+  // ledger, independent of Soroban RPC's state.
+  const outcome = await lookUpTx(hash, horizonUrl, Number(tx.timeBounds?.maxTime));
+  if (outcome === 'landed') return hash;
+  if (outcome === 'failed') {
+    throw failedOnChain(
+      hash,
+      `Soroban transaction ${hash} applied on-chain but failed — no payment was taken`,
+    );
   }
-
-  // Soroban RPC never saw a terminal state AND Horizon is unreachable
-  // (or the response was neither 2xx nor 404). We genuinely don't know
-  // whether the tx landed, so attach txHash and let purchaseCardOWS
-  // give the cards402 backend watcher a chance to credit the order.
-  const err = new Error(
-    `Soroban transaction ${send.hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable`,
+  if (outcome === 'absent') {
+    // `dropped` tells payViaContractOWS that resubmitting with the same sequence is safe.
+    throw Object.assign(
+      new Error(
+        `Soroban transaction ${hash} expired and was never applied on the ledger — the network dropped it pre-apply`,
+      ),
+      { txHash: hash, dropped: true },
+    );
+  }
+  // It may still land, so callers wait for the backend watcher instead of paying again.
+  throw Object.assign(
+    new Error(
+      `Soroban transaction ${hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable or behind`,
+    ),
+    { txHash: hash },
   );
-  (err as Error & { txHash?: string }).txHash = send.hash;
-  throw err;
 }
 
 /**

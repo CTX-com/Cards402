@@ -41,7 +41,7 @@ async function main() {
 
   // Option A: all-in-one helper (recommended for simple use cases)
   try {
-    const result = await purchaseCardOWS({
+    const card = await purchaseCardOWS({
       apiKey: API_KEY,
       baseUrl: BASE_URL,
       walletName: WALLET_NAME,
@@ -51,11 +51,11 @@ async function main() {
     });
 
     console.log('Card delivered!\n');
-    console.log(`  Number: ${result.card.number}`);
-    console.log(`  CVV:    ${result.card.cvv}`);
-    console.log(`  Expiry: ${result.card.expiry}`);
-    console.log(`  Brand:  ${result.card.brand || 'Visa'}`);
-    console.log(`  Order:  ${result.orderId}`);
+    console.log(`  Number: ${card.number}`);
+    console.log(`  CVV:    ${card.cvv}`);
+    console.log(`  Expiry: ${card.expiry}`);
+    console.log(`  Brand:  ${card.brand || 'Visa'}`);
+    console.log(`  Order:  ${card.order_id}`);
     return;
   } catch (err) {
     console.error(`Purchase failed: ${err.message}`);
