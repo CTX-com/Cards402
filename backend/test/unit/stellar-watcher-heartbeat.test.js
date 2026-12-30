@@ -114,22 +114,31 @@ describe('payment watcher poll loop', () => {
       assert.deepEqual(seen, ['tx-4950-1']);
     });
 
-    it('goes stale if the RPC never gives a ledger', async () => {
-      for (const answer of [{ status: 'healthy' }, null]) {
-        health.mock.mockImplementation(async () => answer);
-        const calls = health.mock.callCount();
-        const stop = startWatcher(
-          async () => {},
-          () => {},
-        );
-        while (health.mock.callCount() < calls + 3) await new Promise((r) => setTimeout(r, 2));
-        stop();
-        assert.ok(read('stellar_start_ledger_at'));
+    for (const answer of [{ status: 'healthy' }, null]) {
+      it(`goes stale if the RPC only ever answers ${JSON.stringify(answer)}`, async () => {
+        const times = [];
+        await new Promise((resolve) => {
+          // Stops inside a poll: a watcher stopped between polls lives on when the next one starts.
+          let stop;
+          health.mock.mockImplementation(async () => {
+            times.push(read('stellar_start_ledger_at'));
+            write('stellar_start_ledger_at', OLD);
+            if (times.length === 3) {
+              stop();
+              setImmediate(resolve);
+            }
+            return answer;
+          });
+          stop = startWatcher(
+            async () => {},
+            () => {},
+          );
+        });
+        assert.ok(times[0]);
+        assert.deepEqual(times.slice(1), [OLD, OLD]);
         assert.equal(read('stellar_start_ledger'), undefined);
-        write('stellar_start_ledger_at', OLD);
-      }
-      assert.ok(!isFresh());
-    });
+      });
+    }
 
     it('goes stale if every read after it fails', async () => {
       const fail = () => {
