@@ -240,7 +240,7 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 | 403  | `spend_limit_exceeded`            | Would exceed the key's spend limit                |
 | 404  | `order_not_found`                 | Order doesn't exist or belongs to another key     |
 | 429  | `rate_limit_exceeded`             | 60 orders/hour or 600 polls/min exceeded          |
-| 503  | `service_temporarily_unavailable` | System frozen after repeated failures             |
+| 503  | `service_temporarily_unavailable` | New orders are paused                             |
 
 ## Idempotency
 

@@ -297,7 +297,7 @@ const errors = [
   {
     code: 'service_temporarily_unavailable',
     status: 503,
-    meaning: 'Circuit breaker tripped after repeated failures. Try again later.',
+    meaning: 'New orders are paused. Try again later.',
   },
 ];
 
@@ -1273,7 +1273,7 @@ try {
   } else if (err instanceof RateLimitError) {
     // back off before retrying
   } else if (err instanceof ServiceUnavailableError) {
-    // circuit breaker tripped; retry in a few minutes
+    // new orders are paused; retry in a few minutes
   } else if (err instanceof OrderFailedError) {
     // err.orderId, err.refund.stellar_txid — payment refunded
   } else if (err instanceof WaitTimeoutError) {
@@ -1329,9 +1329,8 @@ try {
             <Code>403 spend_limit_exceeded</Code> until the limit is raised.
           </Para>
           <Para>
-            If the fulfillment system has 3 consecutive failures, a circuit breaker freezes all new
-            orders and returns <Code>503 service_temporarily_unavailable</Code> until an admin
-            manually unfreezes the system.
+            While new orders are paused, <Code>POST /orders</Code> returns{' '}
+            <Code>503 service_temporarily_unavailable</Code>.
           </Para>
 
           <SubTitle>Check your current usage</SubTitle>
