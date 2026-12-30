@@ -148,7 +148,8 @@ const card = await purchaseCardOWS({
 - `phase: 'paid'` only waits for the card.
 - `mayBePaid: false` pays: it is only false when it is known that no payment was taken. If the order needs approval, resume once the owner has approved it.
 - `phase: 'unpaid'` with `txHash` also pays if the ledger shows that transaction failed, or expired without being applied. Until then it waits.
-- `phase: 'unpaid'` with neither only waits, since an earlier payment may have been sent.
+- `payment` (the order's payment instructions) without a `txHash` tells the SDK to pay: `resume: { orderId, payment }` pays whenever the server still shows the order as awaiting payment, without looking for an earlier payment. Use it only when you are sure that nothing was sent.
+- `phase: 'unpaid'` without `mayBePaid: false`, a `txHash` or `payment` only waits, since an earlier payment may have been sent.
 - If you keep only `orderId`, `txHash` and `phase`, a transaction that was dropped cannot be told from one that may still land, so resuming waits until the order expires instead of paying again.
 
 If the order's status cannot be read and you passed neither a `txHash` nor `phase: 'paid'`, the original error is thrown and nothing has changed: retry with the same `resume`.
