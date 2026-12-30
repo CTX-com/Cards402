@@ -25,7 +25,7 @@ export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
     version: 'sdk@0.5.0',
     title: 'SDK 0.5.0 — interrupted purchases can be resumed',
     tags: ['api', 'fix'],
-    body: "purchaseCard() now throws ResumableError when it is interrupted after paying, with the original error in cause, so the order can be finished instead of bought twice. checkSorobanTxLanded() returns 'pending' for a transaction that is not on the ledger, unless expiresAt shows that it can no longer land.",
+    body: "purchaseCardOWS() and purchaseCard() now throw ResumableError when they are interrupted after paying, with the original error in cause, so the order can be finished instead of bought twice. checkSorobanTxLanded() returns 'pending' for a transaction that is not on the ledger, unless expiresAt shows that it can no longer land.",
   },
   {
     date: '2026-04-16',
