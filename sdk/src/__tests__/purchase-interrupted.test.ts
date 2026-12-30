@@ -528,6 +528,13 @@ describe.each(flows)('%s', (_name, purchase) => {
       expect(err).toMatchObject({ phase: 'paid', mayBePaid: true });
     });
 
+    it('does not pay again for a tx that landed, although the caller says nothing was taken', async () => {
+      const horizon = json(200, { successful: true });
+      stubApi({ order: awaitingPayment, stream: ready, horizon });
+      await purchase({ resume: { ...bare, txHash: 'tx-1', mayBePaid: false } });
+      expect(submitSorobanTx).not.toHaveBeenCalled();
+    });
+
     it('never pays an order given its payment but known to be possibly paid', async () => {
       stubApi({ order: awaitingPayment, stream: ready });
       await purchase({

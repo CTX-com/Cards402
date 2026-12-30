@@ -257,7 +257,7 @@ describe('submitSorobanTx — lost send responses', () => {
   });
 });
 
-it('a payment tx expires before the 120s poll gives up on it', async () => {
+it('the expiry of a payment tx and the 15s margin fit inside the 120s poll', async () => {
   const from = 'GA3LSASMTRHWUKOUJ4VXQS6NT2S5GUHZO76MW2CZUQUWC7LSXQROAMGU';
   vi.spyOn(rpc.Server.prototype, 'getAccount').mockResolvedValue(new Account(from, '1'));
   const simulate = vi
@@ -276,6 +276,6 @@ it('a payment tx expires before the 120s poll gives up on it', async () => {
   const { maxTime } = (simulate.mock.calls[0]![0] as Transaction).timeBounds!;
   const secondsLeft = Number(maxTime) - Date.now() / 1000;
   expect(secondsLeft).toBeGreaterThan(60);
-  expect(secondsLeft).toBeLessThan(120);
+  expect(secondsLeft + 15).toBeLessThan(120);
   vi.restoreAllMocks();
 });
