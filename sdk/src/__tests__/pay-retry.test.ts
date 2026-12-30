@@ -185,6 +185,23 @@ describe('payViaContractOWS — retry on dropped Soroban tx', () => {
     });
   });
 
+  it('reports the hash of a retry whose outcome is unknown', async () => {
+    const { deps, submitSpy } = makeDeps();
+    submitSpy
+      .mockRejectedValueOnce(makeDroppedError('DROPPED_HASH'))
+      .mockRejectedValueOnce(Object.assign(new Error('behind'), { txHash: 'UNKNOWN_HASH' }));
+
+    const promise = payViaContractOWS(
+      { walletName: 'fake-wallet', payment: makePayment(), paymentAsset: 'xlm' },
+      deps,
+    );
+    void vi.advanceTimersByTimeAsync(10_000);
+    const err = await promise.catch((e: unknown) => e);
+    expect(err).toMatchObject({ txHash: 'UNKNOWN_HASH' });
+    expect(err).not.toHaveProperty('dropped');
+    expect(submitSpy).toHaveBeenCalledTimes(2);
+  });
+
   it('does NOT retry on a txHash-attached-but-not-dropped error', async () => {
     const { deps, submitSpy } = makeDeps();
     // Horizon-unreachable case: hash attached, dropped flag NOT set.

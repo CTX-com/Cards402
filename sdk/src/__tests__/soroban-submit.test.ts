@@ -13,14 +13,15 @@
 //   - FAILED  from getTransaction           → throws WITHOUT txHash
 //   - NOT_FOUND loop + Horizon 2xx success  → returns hash, no throw
 //   - NOT_FOUND loop + Horizon 2xx failure  → throws WITHOUT txHash
-//   - NOT_FOUND loop + Horizon 404          → throws WITHOUT txHash
+//   - NOT_FOUND loop + Horizon 404, tx expired → throws WITH txHash + dropped
+//   - NOT_FOUND loop + Horizon 404, not yet    → throws WITH txHash
 //   - NOT_FOUND loop + Horizon unreachable  → throws WITH    txHash
 //
-// Only the last case should allow purchaseCardOWS to fall through to
+// Only the last two cases should allow purchaseCardOWS to fall through to
 // waitForCard. Every other case must propagate the error.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { buildContractPaymentTx, submitSorobanTx } from '../soroban';
+import { buildContractPaymentTx, lookUpTx, submitSorobanTx } from '../soroban';
 import { Account, Networks, rpc, type Transaction } from '@stellar/stellar-sdk';
 
 // Minimal mock Transaction — submitSorobanTx only passes it through to
@@ -46,6 +47,14 @@ function makeServer(getResponses: Array<{ status: string } | Error>): MockServer
   });
   return server;
 }
+
+/** Horizon whose latest ledger closed at `closedAt` and that answers a tx lookup with `status`. */
+const horizon = (closedAt: number, status: number) =>
+  vi.fn(async (url: string) =>
+    url.endsWith('/')
+      ? Response.json({ history_latest_ledger_closed_at: new Date(closedAt * 1000).toISOString() })
+      : new Response('{}', { status }),
+  ) as unknown as typeof fetch;
 
 // Fake fetch for the Horizon-last-resort check. Each test installs the
 // behaviour it wants.
@@ -150,31 +159,20 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     expect(res.error!.txHash).toBeUndefined();
   });
 
-  it('throws WITH txHash AND dropped=true when Horizon 404s (provably dropped)', async () => {
-    // Contract changed in the retry-loop work: the 404 case now
-    // carries BOTH the tx hash AND a structured `dropped: true`
-    // marker so payViaContractOWS's retry loop can distinguish
-    // "safe to resubmit with same sequence" from "on-chain failure"
-    // (same sequence would fail tx_bad_seq) and from "pending"
-    // (same sequence might race). Without the marker, the retry
-    // layer couldn't reliably decide whether to rebuild.
-    //
-    // purchaseCardOWS still treats dropped=true as 'unpaid' (does
-    // NOT fall through to waitForCard) so the user doesn't hang on
-    // a card that will never come — see ows.ts outer catch.
+  // A 404 alone proves nothing: Horizon may lag behind the ledger that holds the tx.
+  it.each([
+    ['past the expiry', 1001, true],
+    ['at the expiry', 1000, undefined],
+    ['before the expiry', 999, undefined],
+  ])('on a 404 with the latest ledger %s, dropped is %s', async (_n, closedAt, dropped) => {
     const server = makeServer([{ status: 'NOT_FOUND' }]);
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 404,
-      json: async () => ({}),
-    });
-    const res = await runAndSettle(
-      submitSorobanTx(mockTx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
+    global.fetch = horizon(closedAt, 404);
+    const tx = { timeBounds: { minTime: '0', maxTime: '1000' } } as unknown as Transaction;
+    const { error } = await runAndSettle(
+      submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
     );
-    expect(res.error).toBeDefined();
-    expect(res.error!.message).toContain('never applied on the ledger');
-    expect(res.error!.txHash).toBe('HASH_ABC');
-    expect((res.error as Error & { dropped?: boolean }).dropped).toBe(true);
+    expect(error!.txHash).toBe('HASH_ABC');
+    expect((error as Error & { dropped?: boolean }).dropped).toBe(dropped);
   });
 
   it('throws WITH txHash when Horizon is unreachable (network error)', async () => {
@@ -187,6 +185,25 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     expect(res.error!.message).toContain('Horizon is unreachable');
     // This is the ONLY case where we want the fall-through to waitForCard.
     expect(res.error!.txHash).toBe('HASH_ABC');
+  });
+});
+
+describe('lookUpTx', () => {
+  it('reads the ledger clock before the tx, so that a tx ingested in between is found', async () => {
+    global.fetch = horizon(1001, 404);
+    expect(await lookUpTx('H', 'https://h', 1000)).toBe('absent');
+    expect(vi.mocked(global.fetch).mock.calls.map(([url]) => url)).toEqual([
+      'https://h/',
+      'https://h/transactions/H',
+    ]);
+  });
+
+  it.each([
+    ['a 404 without an expiry', 1001, 404, undefined],
+    ['a server error', 1001, 500, 1000],
+  ])('cannot tell from %s', async (_n, closedAt, status, expiresAt) => {
+    global.fetch = horizon(closedAt, status);
+    expect(await lookUpTx('H', 'https://h', expiresAt)).toBe('unknown');
   });
 });
 

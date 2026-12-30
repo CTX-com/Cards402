@@ -162,6 +162,53 @@ function failedOnChain(hash: string, message: string): Error {
   return Object.assign(new Error(message), { failedTxHash: hash });
 }
 
+/** A signed payment tx: its hash, and the unix seconds after which it can no longer land. */
+export interface SignedTx {
+  txHash: string;
+  txExpiresAt?: number;
+}
+
+export function signedTx(tx: Transaction): SignedTx {
+  return {
+    txHash: tx.hash().toString('hex'),
+    txExpiresAt: Number(tx.timeBounds?.maxTime) || undefined,
+  };
+}
+
+/** Longest any SDK version's payment tx stays valid (180s), plus room for clock skew. */
+export const MAX_TX_LIFETIME_S = 300;
+
+/**
+ * What Horizon shows for a transaction. `absent` means it can no longer land: Horizon's latest
+ * ledger closed after `expiresAt` (the tx's maxTime, in unix seconds). A bare 404 is `unknown`.
+ */
+export async function lookUpTx(
+  hash: string,
+  horizonUrl: string,
+  expiresAt?: number,
+): Promise<'landed' | 'failed' | 'absent' | 'unknown'> {
+  const get = (path: string) =>
+    fetch(`${horizonUrl}${path}`, { signal: AbortSignal.timeout(10_000) });
+  try {
+    // Read the clock first: a ledger ingested between the two requests could hold the tx.
+    const closedAt = await get('/')
+      .then((r) => r.json() as Promise<{ history_latest_ledger_closed_at: string }>)
+      .then((root) => Date.parse(root.history_latest_ledger_closed_at) / 1000)
+      .catch(() => NaN);
+    const res = await get(`/transactions/${hash}`);
+    if (res.ok) {
+      const { successful } = (await res.json()) as { successful?: boolean };
+      if (successful === true) return 'landed';
+      if (successful === false) return 'failed';
+    } else if (res.status === 404 && expiresAt && closedAt > expiresAt) {
+      return 'absent';
+    }
+  } catch {
+    /* unreachable */
+  }
+  return 'unknown';
+}
+
 /**
  * Submit a signed Soroban transaction and poll until it reaches a terminal
  * status. Returns the transaction hash on success.
@@ -262,12 +309,8 @@ export async function submitSorobanTx(
   //   - Any throw whose message starts with "Soroban transaction " is
   //     one of OUR OWN terminal throws; the catch re-raises it out of
   //     the while loop unchanged.
-  //   - A `txHash` is only attached to the final timeout error when we
-  //     genuinely believe the tx MAY still land on the ledger later
-  //     (Horizon unreachable). In every other terminal state — tx
-  //     applied and failed, or Horizon confirms the tx never made a
-  //     ledger — we throw a plain Error, which purchaseCardOWS will
-  //     propagate to the caller instead of entering waitForCard.
+  //   - `txHash` without `dropped` is only attached when the tx MAY still
+  //     land, which sends purchaseCardOWS on to waitForCard.
   const POLL_DEADLINE_MS = 120_000;
   const deadline = Date.now() + POLL_DEADLINE_MS;
   while (Date.now() < deadline) {
@@ -286,23 +329,10 @@ export async function submitSorobanTx(
       // "Bad union switch" = XDR version mismatch between SDK and RPC.
       // The TX was accepted by sendTransaction; confirm via Horizon instead.
       if (String((pollErr as Error)?.message || '').includes('Bad union switch')) {
-        try {
-          const horizonResp = await fetch(`${horizonUrl}/transactions/${hash}`);
-          if (horizonResp.ok) {
-            const horizonData = (await horizonResp.json()) as { successful: boolean };
-            if (horizonData.successful) return hash;
-            // Horizon can see it and it failed — terminal, no recovery.
-            throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain (Horizon)`);
-          }
-        } catch (horizonErr) {
-          // Re-raise our own terminal Horizon throws
-          if (
-            horizonErr instanceof Error &&
-            horizonErr.message.startsWith(`Soroban transaction ${hash}`)
-          ) {
-            throw horizonErr;
-          }
-          /* Horizon unreachable — keep polling Soroban RPC */
+        const outcome = await lookUpTx(hash, horizonUrl);
+        if (outcome === 'landed') return hash;
+        if (outcome === 'failed') {
+          throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain (Horizon)`);
         }
       }
       // Any other poll-layer error: treat as transient, keep polling.
@@ -310,66 +340,32 @@ export async function submitSorobanTx(
     await new Promise((r) => setTimeout(r, 2000));
   }
 
-  // Deadline reached without a terminal status. Before giving up, ask
-  // Horizon what actually happened to the tx — it's the authoritative
-  // record of what hit a ledger, independent of Soroban RPC's state.
-  try {
-    const horizonResp = await fetch(`${horizonUrl}/transactions/${hash}`);
-    if (horizonResp.ok) {
-      const horizonData = (await horizonResp.json()) as { successful: boolean };
-      if (horizonData.successful) return hash;
-      // Tx landed and failed. No recovery path — throw without txHash
-      // so the caller propagates the error instead of waiting on a card
-      // that will never come.
-      throw failedOnChain(
-        hash,
-        `Soroban transaction ${hash} applied on-chain but failed — no payment was taken`,
-      );
-    }
-    if (horizonResp.status === 404) {
-      // Tx was accepted by Soroban RPC (we have a hash) but it never
-      // made it into a ledger on Horizon. This is the "network rejected
-      // at apply time" case — e.g., source account sequence drifted,
-      // host function errored before any effects landed. It is NOT
-      // going to "eventually land".
-      //
-      // Attach both txHash and a structured `dropped: true` marker.
-      // payViaContractOWS's retry loop uses the marker to decide whether
-      // to resubmit with the same sequence (guaranteeing mutual
-      // exclusion). Without the marker, the retry layer can't
-      // distinguish this case from "on-chain failure" (where retrying
-      // would be incorrect because the sequence was consumed by the
-      // failed tx).
-      const droppedErr = new Error(
-        `Soroban transaction ${hash} was submitted but never applied on the ledger within ${POLL_DEADLINE_MS / 1000}s — the network dropped it pre-apply`,
-      ) as Error & { txHash: string; dropped: true };
-      droppedErr.txHash = hash;
-      droppedErr.dropped = true;
-      throw droppedErr;
-    }
-  } catch (horizonErr) {
-    // Re-raise our own terminal Horizon throws; swallow network errors.
-    if (
-      horizonErr instanceof Error &&
-      horizonErr.message.startsWith(`Soroban transaction ${hash}`)
-    ) {
-      throw horizonErr;
-    }
-    /* Horizon itself is unreachable — fall through to the timeout
-       error below, where we attach txHash as a last-resort safety net.
-       The watcher may still credit the order if the tx eventually
-       lands and Horizon comes back up. */
+  // Deadline reached without a terminal status. Horizon is the authoritative record of what hit a
+  // ledger, independent of Soroban RPC's state.
+  const outcome = await lookUpTx(hash, horizonUrl, Number(tx.timeBounds?.maxTime));
+  if (outcome === 'landed') return hash;
+  if (outcome === 'failed') {
+    throw failedOnChain(
+      hash,
+      `Soroban transaction ${hash} applied on-chain but failed — no payment was taken`,
+    );
   }
-
-  // Soroban RPC never saw a terminal state AND Horizon is unreachable
-  // (or the response was neither 2xx nor 404). We genuinely don't know
-  // whether the tx landed, so attach txHash and let purchaseCardOWS
-  // give the cards402 backend watcher a chance to credit the order.
-  const err = new Error(
-    `Soroban transaction ${hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable`,
+  if (outcome === 'absent') {
+    // `dropped` tells payViaContractOWS that resubmitting with the same sequence is safe.
+    throw Object.assign(
+      new Error(
+        `Soroban transaction ${hash} expired and was never applied on the ledger — the network dropped it pre-apply`,
+      ),
+      { txHash: hash, dropped: true },
+    );
+  }
+  // It may still land, so callers wait for the backend watcher instead of paying again.
+  throw Object.assign(
+    new Error(
+      `Soroban transaction ${hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable or behind`,
+    ),
+    { txHash: hash },
   );
-  (err as Error & { txHash?: string }).txHash = hash;
-  throw err;
 }
 
 /**
