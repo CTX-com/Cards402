@@ -131,6 +131,7 @@ function fakeVccHandler(req, res) {
 let request;
 let db;
 let createTestKey;
+let createTestSession;
 let resetDb;
 let handlePayment;
 
@@ -180,7 +181,7 @@ before(async () => {
   };
 
   // 5. Now load the backend and the extracted handler.
-  ({ request, db, createTestKey, resetDb } = require('../helpers/app'));
+  ({ request, db, createTestKey, createTestSession, resetDb } = require('../helpers/app'));
   ({ handlePayment } = require('../../src/payment-handler'));
 });
 
@@ -720,6 +721,68 @@ describe('e2e cards402 ↔ vcc: payment amount validation (audit F0/F7)', () => 
       .get(orderId);
     assert.ok(unmatched);
     assert.equal(unmatched.reason, 'xlm_not_quoted');
+  });
+
+  describe('order approved by the owner', () => {
+    async function approvedOrder() {
+      const { id: keyId, key } = await createTestKey();
+      const { token, userId } = createTestSession();
+      const dashboardId = crypto.randomUUID();
+      db.prepare(`INSERT INTO dashboards (id, user_id, name) VALUES (?, ?, ?)`).run(
+        dashboardId,
+        userId,
+        'approvals',
+      );
+      db.prepare(
+        `UPDATE api_keys SET dashboard_id = ?, policy_require_approval_above_usdc = '5' WHERE id = ?`,
+      ).run(dashboardId, keyId);
+      const created = await createOrderViaApi(key, '10.00');
+      assert.equal(created.status, 202);
+      const approval = await request
+        .post(`/dashboard/approval-requests/${created.body.approval_request_id}/approve`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({});
+      assert.equal(approval.status, 200);
+      const orderId = created.body.order_id;
+      const polled = await request.get(`/v1/orders/${orderId}`).set('X-Api-Key', key);
+      return { orderId, payment: polled.body.payment };
+    }
+
+    async function pay(orderId, paymentAsset, amount) {
+      await handlePayment({
+        txid: `tx-${crypto.randomUUID()}`,
+        paymentAsset,
+        amountUsdc: paymentAsset === 'usdc_soroban' ? amount : null,
+        amountXlm: paymentAsset === 'xlm_soroban' ? amount : null,
+        senderAddress: 'GFAKESENDER00000000000000000000000000000000000000000000000',
+        orderId,
+      });
+      return {
+        status: db.prepare(`SELECT status FROM orders WHERE id = ?`).get(orderId).status,
+        unmatched: db.prepare(`SELECT reason FROM unmatched_payments`).all(),
+      };
+    }
+
+    for (const [asset, field] of [
+      ['usdc_soroban', 'usdc'],
+      ['xlm_soroban', 'xlm'],
+    ]) {
+      it(`credits the quoted ${field} amount`, async () => {
+        const { orderId, payment } = await approvedOrder();
+        assert.deepEqual(await pay(orderId, asset, payment[field].amount), {
+          status: 'ordering',
+          unmatched: [],
+        });
+      });
+    }
+
+    it('still refuses less XLM than was quoted', async () => {
+      const { orderId, payment } = await approvedOrder();
+      const short = (Number(payment.xlm.amount) - 1).toFixed(7);
+      const { status, unmatched } = await pay(orderId, 'xlm_soroban', short);
+      assert.equal(status, 'pending_payment');
+      assert.deepEqual(unmatched, [{ reason: 'underpaid_xlm' }]);
+    });
   });
 
   it('routes payments for unknown order_ids to unmatched_payments', async () => {
