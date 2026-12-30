@@ -5,13 +5,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import {
-  createOWSWallet,
-  getOWSPublicKey,
-  getOWSBalance,
-  addUsdcTrustlineOWS,
-  purchaseCardOWS,
-} from './ows';
+import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
+import { clearOrder, loadSavedOrder, purchaseAndSave } from './commands/purchase';
 import { Cards402Client } from './client';
 import { ResumableError } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
@@ -505,15 +500,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     try {
-      const card = await purchaseCardOWS({
-        apiKey: API_KEY,
-        walletName: OWS_WALLET_NAME,
-        amountUsdc: amount_usdc,
-        paymentAsset: payment_asset,
-        passphrase: OWS_WALLET_PASSPHRASE,
-        vaultPath: OWS_VAULT_PATH,
-        baseUrl: BASE_URL,
-      });
+      const card = await purchaseAndSave(
+        {
+          apiKey: API_KEY,
+          walletName: OWS_WALLET_NAME,
+          amountUsdc: amount_usdc,
+          passphrase: OWS_WALLET_PASSPHRASE,
+          vaultPath: OWS_VAULT_PATH,
+          baseUrl: BASE_URL,
+        },
+        payment_asset,
+      );
 
       return {
         content: [
@@ -543,10 +540,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : err instanceof Error
             ? err.message.slice(0, 200)
             : 'Purchase failed';
-      const nextStep =
-        err instanceof ResumableError
-          ? `\n\nOrder ID: ${err.orderId}\nCall check_order with this order_id to follow the order and collect the card.`
-          : '';
+      const nextStep = !(err instanceof ResumableError)
+        ? ''
+        : `\n\nOrder ID: ${err.orderId}\n` +
+          (err.mayBePaid
+            ? 'Call check_order with this order_id to follow the order and collect the card.'
+            : 'There is nothing to collect yet, and no need for a new order. Finish this one from a ' +
+              "shell that has this server's CARDS402_* and OWS_* environment variables:\n" +
+              `  npx cards402 purchase --resume ${err.orderId}`);
       return {
         content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
         isError: true,
@@ -584,6 +585,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         lines.push(`  CVV:    ${order.card.cvv}`);
         lines.push(`  Expiry: ${order.card.expiry}`);
         lines.push(`  Brand:  ${order.card.brand ?? 'Visa'}`);
+        clearOrder(order_id);
       }
       if (order.error) {
         lines.push('');
@@ -592,7 +594,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);
       }
-      if (order.note) {
+      const sentTx = order.phase === 'expired' && loadSavedOrder(order_id)?.txHash;
+      if (sentTx) {
+        lines.push(
+          `Note: The payment window expired, but a payment may have been taken (tx: ${sentTx}). ` +
+            'Do not pay again; contact support@cards402.com with the order id and this hash.',
+        );
+      } else if (order.note) {
         lines.push(`Note: ${order.note}`);
       }
       return {
