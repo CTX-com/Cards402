@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const { rateLimit, ipKeyGenerator, MemoryStore } = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const db = require('./db');
 const { log } = require('./lib/logger');
 const auth = require('./middleware/auth');
@@ -632,55 +632,12 @@ app.get('/status', statusLimiter, (req, res) => {
   });
 });
 
-// Adversarial audit F1-auth (2026-04-15): pre-auth DoS amplifier cap.
-//
-// `app.use('/v1', auth)` runs every /v1/* request through bcrypt before
-// any per-route rate limiter kicks in. A malformed-but-prefix-valid key
-// triggers one bcrypt compare (~60ms at cost 10) on a clean install, or
-// up to 20 compares on legacy installs via the NULL-prefix fallback —
-// see middleware/auth.js::MAX_AUTH_CANDIDATES. At 1 compare per request,
-// an attacker flooding bad keys saturates a single CPU core with ~15
-// requests per second. At 20 compares per request, 1 request per second
-// is enough.
-//
-// Fix: failed-auth-only rate limiter, keyed per-IP, applied BEFORE the
-// auth middleware. Each request is counted up front and refunded as soon
-// as auth accepts its key, so whatever a valid key's request does next
-// (4xx, 5xx, dropped stream) costs nothing. Only 401s from auth itself
-// consume budget.
-//
-// Default 60 failures per 15 minutes per IP. Generous for real agent
-// rotations or initial misconfiguration (a handful of failed attempts
-// before the operator realises they copy-pasted the wrong key),
-// strict enough to cap the amplifier at 60 × 60ms = 3.6s of CPU per
-// IP per 15 minutes ≈ 0.4% CPU per attacker IP. A multi-IP distributed
-// attack still works but costs the attacker real infrastructure for a
-// fraction-of-a-percent CPU hit per IP. Env-configurable via
-// AUTH_FAILURE_LIMIT_PER_WINDOW so ops can tighten further after
-// observing real traffic.
-const authFailureStore = new MemoryStore();
-const authFailureLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: parseInt(process.env.AUTH_FAILURE_LIMIT_PER_WINDOW || '60', 10),
-  // Not skipFailedRequests: it refunds any early close, so hanging up would make guesses free.
-  store: authFailureStore,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  handler: (_req, res) =>
-    res.status(429).json({
-      error: 'too_many_failed_auth_attempts',
-      message:
-        'Too many failed authentication attempts from this IP. Wait a few minutes and retry with a valid key.',
-    }),
-});
-
 // Mount MPP routes BEFORE the auth chain — the whole point of MPP is
 // unauthenticated payment discovery, so /v1/.well-known/mpp,
 // /v1/cards/:product/:amount, and /v1/mpp/receipts/:id must be reachable
 // without an X-Api-Key header. The router's handlers only match those
 // specific paths; any other /v1 request falls through via next() into
-// authFailureLimiter + auth below, so no other endpoint accidentally
-// loses authentication.
+// auth below, so no other endpoint accidentally loses authentication.
 //
 // Gated by MPP_ENABLED so the code can ship dark in prod before rollout.
 if ((process.env.MPP_ENABLED || 'false') === 'true') {
@@ -688,17 +645,8 @@ if ((process.env.MPP_ENABLED || 'false') === 'true') {
   app.use('/v1', buildMppRouter());
 }
 
-// Order is critical: authFailureLimiter MUST run before auth. If it
-// runs after, the bcrypt compare has already executed and the cap is
-// pointless.
-app.use('/v1', authFailureLimiter);
-
 // All /v1/* routes require a valid API key
 app.use('/v1', auth);
-app.use('/v1', (/** @type {any} */ req, _res, next) => {
-  authFailureStore.decrement(req.rateLimit.key);
-  next();
-});
 
 app.use('/v1/orders', ordersRouter);
 

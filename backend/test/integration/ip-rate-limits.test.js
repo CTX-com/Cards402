@@ -10,7 +10,7 @@ const { once } = require('node:events');
 const http = require('node:http');
 const bcrypt = require('bcryptjs');
 const supertest = require('supertest');
-const { createTestKey, seedOrder, resetDb } = require('../helpers/app');
+const { db, createTestKey, seedOrder, resetDb } = require('../helpers/app');
 const app = require('../../src/app');
 
 let server;
@@ -99,6 +99,73 @@ describe('per-IP rate limits', () => {
         assert.equal(res.status, 404);
       }
       assert.equal(await badKeysAllowed(ip), LIMIT);
+    });
+
+    for (const [error, fields] of [
+      ['api_key_suspended', { suspended: 1 }],
+      ['api_key_expired', { expiresAt: '2020-01-01T00:00:00Z' }],
+    ]) {
+      it(`is not spent by a key refused with ${error}`, async () => {
+        const ip = `203.0.${subnet}.1`;
+        const { key } = await createTestKey(fields);
+        for (let i = 0; i < LIMIT + 5; i++) {
+          const res = await request
+            .get('/v1/usage')
+            .set('X-Api-Key', key)
+            .set('X-Forwarded-For', ip);
+          assert.equal(res.status, 401);
+          assert.equal(res.body.error, error);
+        }
+        assert.equal(await badKeysAllowed(ip), LIMIT);
+      });
+    }
+
+    it('once spent, refuses every request before the hash compare', async (t) => {
+      const ip = `203.0.${subnet}.1`;
+      const { key } = await createTestKey();
+      const send = (k) => request.get('/v1/usage').set('X-Api-Key', k).set('X-Forwarded-For', ip);
+      const compare = t.mock.method(bcrypt, 'compare');
+      // Same prefix as a real key, so each guess costs a hash compare.
+      const wrongKey = key.slice(0, 21) + '0'.repeat(key.length - 21);
+      for (let i = 0; i < LIMIT; i++) assert.equal((await send(wrongKey)).status, 401);
+      assert.equal(compare.mock.callCount(), LIMIT);
+
+      for (const k of [wrongKey, key]) {
+        const res = await send(k);
+        assert.equal(res.status, 429);
+        assert.equal(res.body.error, 'too_many_failed_auth_attempts');
+        assert.ok(Number(res.headers['retry-after']) > 0);
+      }
+      assert.equal(compare.mock.callCount(), LIMIT);
+    });
+
+    it('is not spent by 100 simultaneous valid requests on warm connections', async () => {
+      const { id, key } = await createTestKey();
+      // Production hash cost, so all 100 are waiting on the compare at once.
+      const hash = await bcrypt.hash(key, 10);
+      db.prepare(`UPDATE api_keys SET key_hash = ? WHERE id = ?`).run(hash, id);
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 100, maxFreeSockets: 100 });
+      const headers = { 'X-Api-Key': key, 'X-Forwarded-For': `203.0.${subnet}.1` };
+      const send = async (path) => {
+        const req = http.get({
+          host: '127.0.0.1',
+          port: server.address().port,
+          path,
+          agent,
+          headers,
+        });
+        const [res] = await once(req, 'response');
+        res.resume();
+        await once(res, 'end');
+        return { status: res.statusCode, warm: req.reusedSocket };
+      };
+      const burst = (path) => Promise.all(Array.from({ length: 100 }, () => send(path)));
+
+      await burst('/not-a-route');
+      const ok = { status: 200, warm: true };
+      assert.deepEqual(await burst('/v1/usage'), Array(100).fill(ok));
+      for (let i = 0; i < 3; i++) assert.deepEqual(await send('/v1/usage'), ok);
+      agent.destroy();
     });
 
     it("is not spent by a valid key's dropped streams", async () => {
