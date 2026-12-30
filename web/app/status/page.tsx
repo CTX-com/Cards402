@@ -1,6 +1,8 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { headers } from 'next/headers';
 import { PageHero, PageSection } from '@/app/components/MarketingPage';
+import { forwardedHeaders } from '@/app/lib/admin-session';
 import { ogForPage, twitterForPage } from '@/app/lib/seo';
 
 export const metadata: Metadata = {
@@ -95,13 +97,17 @@ function isBackendStatus(v: unknown): v is BackendStatus {
 // null if the response doesn't match the current schema (graceful
 // degradation during backend version skew).
 async function fetchBackendStatus(): Promise<BackendStatus | null> {
-  const url = process.env.NEXT_PUBLIC_API_BASE_URL
-    ? `${process.env.NEXT_PUBLIC_API_BASE_URL.replace(/\/v1\/?$/, '')}/status`
-    : 'https://api.cards402.com/status';
+  // The internal URL skips the reverse proxy, which would overwrite the forwarded client IP.
+  const base =
+    process.env.CARDS402_BACKEND_URL ??
+    process.env.NEXT_PUBLIC_API_BASE_URL ??
+    'https://api.cards402.com';
+  const url = `${base.replace(/\/(v1\/?)?$/, '')}/status`;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     const res = await fetch(url, {
+      headers: forwardedHeaders(await headers()),
       signal: ctrl.signal,
       cache: 'no-store',
     });

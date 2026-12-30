@@ -76,12 +76,26 @@ function shortString(value, max) {
 
 // ── Live SSE feed ─────────────────────────────────────────────────────────────
 
+// Events that change an order but name only its id, so the stream looks up the owner. Leave out
+// events raised before the caller or payment is verified (callback.*, payment.*): anyone who knows
+// an order id could use those to drive the owner's dashboard.
+const ORDER_CHANGE_EVENTS = new Set([
+  'vcc.invoice',
+  'ctx.payment_ambiguous',
+  'order.quarantined',
+  'refund.sent',
+  'refund.send_failed',
+  'refund.skipped_frozen',
+  'refund.unknown_asset',
+  'approval.order_state_drift',
+]);
+
 // GET /dashboard/stream — Server-Sent Events feed of state changes
-// scoped to this user's dashboard. Pushes every agent_state / order /
-// approval transition that involves one of the user's api_keys, plus a
-// coarse 'refresh' ping when business events unrelated to a specific
-// key happen (system freeze, key lifecycle). Clients should refetch
-// their full state on 'refresh' and patch on the typed events.
+// scoped to this user's dashboard. Events about one of its api_keys or
+// the dashboard itself are sent in full. Changes to its orders that
+// lack a key id, and a platform unfreeze, are sent as an empty
+// 'refresh'. Everything else is dropped. Clients should refetch their
+// full state on any event.
 router.get('/stream', (req, res) => {
   const { subscribe } = require('../lib/event-bus');
   const { tryAcquireStreamSlot, releaseStreamSlot } = require('./orders');
@@ -107,6 +121,11 @@ router.get('/stream', (req, res) => {
     db.prepare(`SELECT id FROM api_keys WHERE dashboard_id = ?`).all(dashboardId)
   );
   const ownedKeys = new Set(keyRows.map((r) => r.id));
+
+  function ownsOrder(orderId) {
+    const order = db.prepare(`SELECT api_key_id FROM orders WHERE id = ?`).get(orderId);
+    return ownedKeys.has(order?.api_key_id);
+  }
 
   // F1-dashboard-stream: forward-declare state and wire req.on('close')
   // IMMEDIATELY after acquiring the slot — before flushHeaders — so a
@@ -188,12 +207,18 @@ router.get('/stream', (req, res) => {
       return;
     }
 
-    // Standard filter — only forward events about keys this dashboard owns.
-    // Events with no api_key_id (system, frozen, etc.) pass through to all
-    // dashboards; that's the broadcast channel for global state changes.
     const keyId = evt.api_key_id ?? evt.fields?.api_key_id;
-    if (keyId && !ownedKeys.has(keyId)) return;
-    send(evt.type, evt);
+    if (ownedKeys.has(keyId) || evt.fields?.dashboard_id === dashboardId) {
+      send(evt.type, evt);
+      return;
+    }
+
+    if (
+      evt.name === 'platform.unfreeze' ||
+      (ORDER_CHANGE_EVENTS.has(evt.name) && ownsOrder(evt.fields.order_id))
+    ) {
+      send('refresh', {});
+    }
   });
 
   keepalive = setInterval(() => {

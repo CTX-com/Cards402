@@ -19,7 +19,12 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { cookies } from 'next/headers';
-import { ADMIN_SESSION_COOKIE, getBackendBaseUrl, verifySession } from '@/app/lib/admin-session';
+import {
+  ADMIN_SESSION_COOKIE,
+  forwardedHeaders,
+  getBackendBaseUrl,
+  verifySession,
+} from '@/app/lib/admin-session';
 
 export const runtime = 'nodejs';
 
@@ -54,7 +59,7 @@ async function proxy(req: NextRequest, { params }: { params: Promise<{ path: str
 
   const upstreamHeaders: Record<string, string> = {
     Authorization: `Bearer ${session.token}`,
-    'X-Forwarded-Proto': 'https',
+    ...forwardedHeaders(req.headers),
   };
 
   // Detect an SSE request up-front — either the caller set the Accept

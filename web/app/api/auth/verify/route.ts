@@ -7,6 +7,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import {
   ADMIN_SESSION_COOKIE,
   SESSION_TTL_MS,
+  forwardedHeaders,
   getBackendBaseUrl,
   signSession,
 } from '@/app/lib/admin-session';
@@ -32,7 +33,7 @@ export async function POST(req: NextRequest) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Forwarded-Proto': 'https',
+      ...forwardedHeaders(req.headers),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),

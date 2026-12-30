@@ -4,6 +4,7 @@
 // Key format: cards402_<48 random hex chars>; key_prefix = chars 9-21 of the key.
 
 const bcrypt = require('bcryptjs');
+const { ipKeyGenerator, MemoryStore } = require('express-rate-limit');
 const db = require('../db');
 
 // cards402_<48 hex> → 9 + 48 = 57 chars exactly. We allow the header
@@ -24,6 +25,13 @@ const KEY_MAX_LENGTH = 128; // anything longer is either wrong or hostile
 // unusual legacy-install case and still lets any real match through.
 // Adversarial audit F1-auth.
 const MAX_AUTH_CANDIDATES = 20;
+
+// Per-IP budget of missing or wrong keys, to limit the bcrypt work guessing can buy. Simultaneous
+// requests can overshoot it. A real key never counts, or it would lock out others on its IP.
+const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_FAILURE_LIMIT = parseInt(process.env.AUTH_FAILURE_LIMIT_PER_WINDOW || '60', 10);
+const authFailures = new MemoryStore();
+authFailures.init(/** @type {any} */ ({ windowMs: AUTH_FAILURE_WINDOW_MS }));
 
 // One-time startup check: log the count of legacy NULL-prefix rows so
 // operators can decide whether to migrate them. Without this, a legacy
@@ -47,12 +55,31 @@ try {
 }
 
 module.exports = async function auth(req, res, next) {
+  // Resolved before any bcrypt work: req.ip can be lost once the client hangs up.
+  const ipKey = ipKeyGenerator(req.ip);
+  const failures = await authFailures.get(ipKey);
+  const resetInMs = failures?.resetTime ? failures.resetTime.getTime() - Date.now() : 0;
+  if (failures && failures.totalHits >= AUTH_FAILURE_LIMIT && resetInMs > 0) {
+    res.set('Retry-After', String(Math.ceil(resetInMs / 1000)));
+    return res.status(429).json({
+      error: 'too_many_failed_auth_attempts',
+      message:
+        'Too many failed authentication attempts from this IP. Wait a few minutes and retry with a valid key.',
+    });
+  }
+
+  /** @param {'missing_api_key' | 'invalid_api_key'} error */
+  function reject(error) {
+    void authFailures.increment(ipKey);
+    return res.status(401).json({ error });
+  }
+
   const rawKey = req.headers['x-api-key'];
   // Coerce to a single string. Express hands duplicated headers through
   // as either a joined string or (for some header names) an array; reject
   // arrays outright rather than risk `.startsWith` throwing below.
-  if (!rawKey) return res.status(401).json({ error: 'missing_api_key' });
-  if (typeof rawKey !== 'string') return res.status(401).json({ error: 'invalid_api_key' });
+  if (!rawKey) return reject('missing_api_key');
+  if (typeof rawKey !== 'string') return reject('invalid_api_key');
   const key = rawKey;
 
   // Early rejections — no DB work, no bcrypt work. A malformed key used
@@ -60,7 +87,7 @@ module.exports = async function auth(req, res, next) {
   // which let an attacker turn one HTTP request into O(n) bcrypt work on
   // our box. Now we bail before touching the DB.
   if (!key.startsWith('cards402_') || key.length < KEY_MIN_LENGTH || key.length > KEY_MAX_LENGTH) {
-    return res.status(401).json({ error: 'invalid_api_key' });
+    return reject('invalid_api_key');
   }
   const keyPrefix = key.slice(9, 21);
 
@@ -68,12 +95,14 @@ module.exports = async function auth(req, res, next) {
   // fallback catches any legacy rows created before the column existed
   // (very old installs); it's typically zero extra rows on modern DBs.
   // LIMIT MAX_AUTH_CANDIDATES bounds the DoS amplifier — see the
-  // constant's comment for the rationale.
+  // constant's comment for the rationale. The order keeps disabled
+  // legacy rows from crowding out keys that can still authenticate.
   const candidates = /** @type {any[]} */ (
     db
       .prepare(
         `SELECT * FROM api_keys
-         WHERE enabled = 1 AND (key_prefix = ? OR key_prefix IS NULL)
+         WHERE key_prefix = ? OR key_prefix IS NULL
+         ORDER BY key_prefix IS NULL, enabled DESC
          LIMIT ?`,
       )
       .all(keyPrefix, MAX_AUTH_CANDIDATES)
@@ -94,6 +123,9 @@ module.exports = async function auth(req, res, next) {
       continue;
     }
     if (!matched) continue;
+
+    // Same answer as a wrong key, so a disabled key isn't revealed as real.
+    if (!candidate.enabled) return res.status(401).json({ error: 'invalid_api_key' });
 
     // Post-match gates. Each returns a specific error so legitimate key
     // holders can tell the difference between "your key is wrong" and
@@ -164,5 +196,5 @@ module.exports = async function auth(req, res, next) {
     return next();
   }
 
-  return res.status(401).json({ error: 'invalid_api_key' });
+  return reject('invalid_api_key');
 };

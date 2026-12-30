@@ -187,7 +187,7 @@ async function installMocks(page: Page) {
 
   // SSE stream — return an empty event-stream so the EventSource attaches
   // and immediately ends. The dashboard's reconnect backoff handles that
-  // gracefully (it just retries on a 2s timer which the test never waits for).
+  // gracefully (it just retries on a 10s timer which the test never waits for).
   await page.route('**/api/admin-proxy/dashboard/stream', (route: Route) =>
     route.fulfill({
       status: 200,

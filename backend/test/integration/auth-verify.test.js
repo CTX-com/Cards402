@@ -18,7 +18,12 @@ const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
-const { request, db, resetDb } = require('../helpers/app');
+const { newClient, db, resetDb } = require('../helpers/app');
+
+let request;
+beforeEach(() => {
+  request = newClient();
+});
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');

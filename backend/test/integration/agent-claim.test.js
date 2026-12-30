@@ -29,8 +29,13 @@ require('../helpers/env');
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { v4: uuidv4 } = require('uuid');
-const { request, db, resetDb, createTestKey, createTestSession } = require('../helpers/app');
+const { newClient, db, resetDb, createTestKey, createTestSession } = require('../helpers/app');
 const { hashClaimCode } = require('../../src/lib/claim-hash');
+
+let request;
+beforeEach(() => {
+  request = newClient();
+});
 
 // ── Helpers ────────────────────────────────────────────────────────────
 

@@ -43,9 +43,8 @@ process.env.RETRY_BACKOFF_MS = '0';
 // auth-middleware.test.js, orders.test.js, platform.test.js, etc. —
 // all from 127.0.0.1 — so the prod default would trip mid-suite and
 // cause downstream tests to see 429 instead of the expected 401/403.
-// Raise the cap to 10_000 in test env so only the dedicated regression
-// test for the limiter (which lowers it explicitly via its own
-// helpers) exercises the cap.
+// Raise the cap to 10_000 in test env so only ip-rate-limits.test.js
+// (which restores the production default) exercises the cap.
 process.env.AUTH_FAILURE_LIMIT_PER_WINDOW = '10000';
 
 // Machine Payments Protocol — feature-flagged in production. Tests

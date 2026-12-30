@@ -295,6 +295,18 @@ const errors = [
       'Too many orders (60/hour) or too many polls (600/minute). Back off and retry; the window is rolling.',
   },
   {
+    code: 'too_many_failed_auth_attempts',
+    status: 429,
+    meaning:
+      'Your IP sent 60 requests with a missing or wrong API key within 15 minutes. Every key on that IP is refused until the time in Retry-After has passed.',
+  },
+  {
+    code: 'too_many_requests',
+    status: 429,
+    meaning:
+      'Too many requests from your IP to an endpoint that needs no API key. Wait a minute and retry.',
+  },
+  {
     code: 'service_temporarily_unavailable',
     status: 503,
     meaning: 'New orders are paused. Try again later.',
@@ -1322,6 +1334,14 @@ try {
           </ul>
           <Para>
             Exceeded limits return <Code>429 rate_limit_exceeded</Code>.
+          </Para>
+          <Para>
+            Two limits apply per IP address instead. After 60 requests with a missing or wrong API
+            key in 15 minutes, every request from that IP, even with a valid key, returns{' '}
+            <Code>429 too_many_failed_auth_attempts</Code> until the time in the{' '}
+            <Code>Retry-After</Code> header has passed. Endpoints that need no API key have their
+            own per-minute limits and return <Code>429 too_many_requests</Code>: 10 claim attempts,
+            30 MPP challenges and 300 MPP payment retries.
           </Para>
           <Para>
             However, each API key can have an optional <Code>spend_limit_usdc</Code> configured by

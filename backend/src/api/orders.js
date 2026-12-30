@@ -65,7 +65,7 @@ const orderCreateLimiter = rateLimit({
     if (rpm && rpm > 0) return rpm * 60; // convert rpm → per-hour
     return 60; // default 60/hour
   },
-  keyGenerator: (req) => req.apiKey?.id || /** @type {any} */ (ipKeyGenerator)(req),
+  keyGenerator: (req) => req.apiKey?.id || ipKeyGenerator(req.ip),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (req, res) =>
@@ -125,7 +125,7 @@ function openSSEStreamCount() {
 const orderPollLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 600,
-  keyGenerator: (req) => req.apiKey?.id || /** @type {any} */ (ipKeyGenerator)(req),
+  keyGenerator: (req) => req.apiKey?.id || ipKeyGenerator(req.ip),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (req, res) =>

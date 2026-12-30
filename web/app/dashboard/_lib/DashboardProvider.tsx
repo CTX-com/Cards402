@@ -4,11 +4,11 @@
 //
 // Data flow:
 //   1. Initial fetchAll() on mount after auth
-//   2. SSE /dashboard/stream → triggers fetchAll() on every event
+//   2. SSE /dashboard/stream → coalesced fetchAll() on events (live-refresh.ts)
 //   3. Horizon balances polled on a 30s interval for funded wallets
 //   4. Optimistic local updates (e.g. after createAgent) also refetch
 //
-// Full refetch on every event is simple and resilient; per-event
+// Full refetch is simple and resilient; per-event
 // patching is a future optimisation if the agent list gets large.
 
 'use client';
@@ -24,7 +24,6 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  API_BASE,
   USDC_ISSUER,
   type ApiKey,
   type ApprovalRequest,
@@ -34,6 +33,7 @@ import {
   type WalletBalance,
 } from './types';
 import { fetchAgents, fetchApprovals, fetchDashboard, fetchMe, fetchOrders } from './api';
+import { startLiveRefresh } from './live-refresh';
 
 interface DashboardState {
   loading: boolean;
@@ -154,64 +154,9 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh]);
 
-  // SSE: the backend emits a single event per state change. We don't
-  // care about the event body — we just full-refetch. Auto-reconnect
-  // with 2s backoff, plus a 60s safety net in case the stream silently
-  // wedges behind a proxy that can't do text/event-stream.
   useEffect(() => {
     if (!user) return;
-    let closed = false;
-    let abort: AbortController | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const safety = setInterval(() => {
-      void refresh();
-    }, 60_000);
-
-    async function openStream() {
-      if (closed) return;
-      abort = new AbortController();
-      try {
-        const res = await fetch(`${API_BASE}/dashboard/stream`, {
-          headers: { Accept: 'text/event-stream' },
-          signal: abort.signal,
-        });
-        if (!res.ok || !res.body) throw new Error(`stream http ${res.status}`);
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        while (!closed) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          // Normalize CRLF and bare CR to LF before accumulating —
-          // same fix as sdk/src/client.ts SSE parser. A proxy that
-          // rewrites line endings to \r\n would otherwise prevent
-          // '\n\n' from ever matching.
-          buf += decoder
-            .decode(value, { stream: true })
-            .replace(/\r\n/g, '\n')
-            .replace(/\r/g, '\n');
-          let idx: number;
-          while ((idx = buf.indexOf('\n\n')) !== -1) {
-            const event = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            if (event.includes('data:')) void refresh();
-          }
-          // Cap the buffer to prevent unbounded growth on malformed streams.
-          if (buf.length > 1024 * 1024) buf = '';
-        }
-      } catch {
-        /* reconnect */
-      } finally {
-        if (!closed) timer = setTimeout(openStream, 2000);
-      }
-    }
-    void openStream();
-    return () => {
-      closed = true;
-      abort?.abort();
-      if (timer) clearTimeout(timer);
-      clearInterval(safety);
-    };
+    return startLiveRefresh(refresh);
   }, [user, refresh]);
 
   // Horizon balances for every agent that has a wallet address. Polls
