@@ -161,7 +161,8 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
 
   // A 404 alone proves nothing: Horizon may lag behind the ledger that holds the tx.
   it.each([
-    ['past the expiry', 1001, true],
+    ['past the expiry and the margin', 1016, true],
+    ['within the margin', 1015, undefined],
     ['at the expiry', 1000, undefined],
     ['before the expiry', 999, undefined],
   ])('on a 404 with the latest ledger %s, dropped is %s', async (_n, closedAt, dropped) => {
@@ -173,6 +174,19 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     );
     expect(error!.txHash).toBe('HASH_ABC');
     expect((error as Error & { dropped?: boolean }).dropped).toBe(dropped);
+  });
+
+  it('can still prove a drop at the end of the poll when Horizon is one ledger behind', async () => {
+    const server = makeServer([{ status: 'NOT_FOUND' }]);
+    global.fetch = vi.fn((url: string) =>
+      horizon(Date.now() / 1000 - 6, 404)(url),
+    ) as unknown as typeof fetch;
+    const maxTime = String(Math.floor(Date.now() / 1000) + 90);
+    const tx = { timeBounds: { minTime: '0', maxTime } } as unknown as Transaction;
+    const { error } = await runAndSettle(
+      submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]),
+    );
+    expect(error).toMatchObject({ txHash: 'HASH_ABC', dropped: true });
   });
 
   it('throws WITH txHash when Horizon is unreachable (network error)', async () => {
@@ -190,7 +204,7 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
 
 describe('lookUpTx', () => {
   it('reads the ledger clock before the tx, so that a tx ingested in between is found', async () => {
-    global.fetch = horizon(1001, 404);
+    global.fetch = horizon(1016, 404);
     expect(await lookUpTx('H', 'https://h', 1000)).toBe('absent');
     expect(vi.mocked(global.fetch).mock.calls.map(([url]) => url)).toEqual([
       'https://h/',
@@ -199,8 +213,8 @@ describe('lookUpTx', () => {
   });
 
   it.each([
-    ['a 404 without an expiry', 1001, 404, undefined],
-    ['a server error', 1001, 500, 1000],
+    ['a 404 without an expiry', 1016, 404, undefined],
+    ['a server error', 1016, 500, 1000],
   ])('cannot tell from %s', async (_n, closedAt, status, expiresAt) => {
     global.fetch = horizon(closedAt, status);
     expect(await lookUpTx('H', 'https://h', expiresAt)).toBe('unknown');

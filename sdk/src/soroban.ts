@@ -144,7 +144,7 @@ export async function buildContractPaymentTx(
     networkPassphrase: opts.networkPassphrase,
   })
     .addOperation(op)
-    // Shorter than submitSorobanTx's 120s poll, so a tx it reports as missing can no longer land.
+    // Ends more than EXPIRY_MARGIN_S before submitSorobanTx's 120s poll, so that can prove a drop.
     .setTimeout(90)
     .build();
 
@@ -191,9 +191,13 @@ export async function reportSigned(
 /** Longest any SDK version's payment tx stays valid (180s), plus room for clock skew. */
 export const MAX_TX_LIFETIME_S = 300;
 
+/** The ledger clock and the tx lookup may be answered by nodes that are a few ledgers apart. */
+const EXPIRY_MARGIN_S = 15;
+
 /**
  * What Horizon shows for a transaction. `absent` means it can no longer land: Horizon's latest
- * ledger closed after `expiresAt` (the tx's maxTime, in unix seconds). A bare 404 is `unknown`.
+ * ledger closed over EXPIRY_MARGIN_S after `expiresAt` (the tx's maxTime, in unix seconds). A bare
+ * 404 is `unknown`.
  */
 export async function lookUpTx(
   hash: string,
@@ -213,7 +217,7 @@ export async function lookUpTx(
       const { successful } = (await res.json()) as { successful?: boolean };
       if (successful === true) return 'landed';
       if (successful === false) return 'failed';
-    } else if (res.status === 404 && expiresAt && closedAt > expiresAt) {
+    } else if (res.status === 404 && expiresAt && closedAt > expiresAt + EXPIRY_MARGIN_S) {
       return 'absent';
     }
   } catch {

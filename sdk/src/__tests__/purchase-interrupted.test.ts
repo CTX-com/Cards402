@@ -421,7 +421,7 @@ describe.each(flows)('%s', (_name, purchase) => {
         order: awaitingPayment,
         stream: ready,
         horizon: text(404, ''),
-        closedAt: txExpiresAt! + 1,
+        closedAt: txExpiresAt! + 16,
       });
       await purchase({ resume: { orderId, txHash, phase, txExpiresAt } });
       expect(submitSorobanTx).toHaveBeenCalledTimes(1);
