@@ -263,7 +263,7 @@ See `backend/.env.example` for the full list with comments. Critical ones:
 
 ## Where to look when something breaks
 
-- Soroban event watcher silent → `backend/src/payments/stellar.js` (check `stellar_start_ledger`)
+- Soroban event watcher silent → `backend/src/payments/stellar.js` (check `stellar_start_ledger_at`)
 - Order stuck in `ordering` → `backend/src/jobs.js reconcileOrderingFulfillment` logs
 - vcc callback rejected → `backend/src/api/vcc-callback.js` (HMAC + timestamp window)
 - Webhook to agent not delivered → `webhook_queue` table; `retryWebhooks` job

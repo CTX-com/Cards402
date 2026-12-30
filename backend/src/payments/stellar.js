@@ -74,8 +74,8 @@ function saveStartLedger(ledger) {
   } catch (_) {}
 }
 
-// /status calls the watcher stalled when this gets old, so call it only on real progress: the read
-// position moved or an event was handled. An RPC that answers but is stuck on one ledger is neither.
+// /status calls the watcher stalled when this gets old, so call it only when the read position moves.
+// Handling an event is not enough: a batch with a failing payment is handled again and again.
 function markProgress() {
   db.prepare(
     `INSERT OR REPLACE INTO system_state (key, value) VALUES ('stellar_start_ledger_at', ?)`,
@@ -145,6 +145,7 @@ async function poll(onPayment, log) {
         const latest = await rpcServer.getLatestLedger();
         sl = Math.max(1, latest.sequence - 100);
         saveStartLedger(sl);
+        markProgress(); // starts the clock, so a watcher whose reads never succeed goes stale
       }
     }
 
@@ -171,7 +172,6 @@ async function poll(onPayment, log) {
 
     for (const event of events) {
       await handlePaymentEvent(event, onPayment, log);
-      markProgress();
     }
 
     // Advance the pagination cursor authoritatively. Soroban RPC always
@@ -186,9 +186,8 @@ async function poll(onPayment, log) {
       saveEventCursor(result.cursor);
       if (result.cursor !== cursor) markProgress();
       if (events.length > 0) {
-        // Keep stellar_start_ledger in sync for ops visibility — it is
-        // the value surfaced by /status as "last processed ledger" and
-        // is also the fallback if the cursor ever gets cleared.
+        // The fallback if the cursor ever gets cleared. It only moves with
+        // events, so it does not show how far the watcher has read.
         saveStartLedger(events[events.length - 1].ledger + 1);
       }
     } else if (result.latestLedger && events.length === 0) {

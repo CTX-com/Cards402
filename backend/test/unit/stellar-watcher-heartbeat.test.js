@@ -99,15 +99,35 @@ describe('payment watcher poll loop', () => {
       assert.ok(isFresh());
     });
 
-    it('each payment handled while a long batch is still running', async () => {
-      const fresh = [];
+    it('not a batch that is handled again because one payment keeps failing', async () => {
       const events = [payment(1001, 1), payment(1001, 2)];
+      const handled = [];
       await run(
-        1,
+        3,
         () => ({ events, cursor: events[1].id, latestLedger: 1001 }),
-        async () => fresh.push(isFresh()),
+        async ({ txid }) => {
+          handled.push(txid);
+          if (txid === events[1].txHash) throw new Error('dispatch failed');
+        },
       );
-      assert.deepEqual(fresh, [false, true]);
+      assert.equal(handled.length, 6);
+      assert.ok(!isFresh());
+    });
+
+    it('a first start, but not the failed reads that follow it', async () => {
+      db.prepare(`DELETE FROM system_state WHERE key LIKE 'stellar%'`).run();
+      const latest = mock.method(rpc.Server.prototype, 'getLatestLedger', async () => ({
+        sequence: 5000,
+      }));
+      const fail = () => {
+        throw new Error('rpc down');
+      };
+      await run(1, fail);
+      assert.ok(read('stellar_start_ledger_at'));
+      write('stellar_start_ledger_at', OLD);
+      await run(3, fail);
+      latest.mock.restore();
+      assert.ok(!isFresh());
     });
 
     it('not an RPC whose cursor stays put', async () => {
