@@ -367,6 +367,24 @@ describe('mppCharge — interrupted after payment', () => {
     });
   });
 
+  const past = () => ({
+    status: 402,
+    body: mockChallengeBody({ expires_at: new Date(Date.now() - 1000).toISOString() }),
+  });
+  const refused = () => ({ status: 401, body: { error: 'challenge_expired' } });
+  it.each([
+    ['the deadline has passed', [past, networkDown], undefined],
+    ['redeeming is refused as expired', [challenge, refused], undefined],
+    ['the deadline passed while polling', [past, accepted, networkDown], '/v1/mpp/receipts/r'],
+  ])('sends the caller to support when %s', async (_n, steps, receipt) => {
+    const err = await charge(steps, async () => 'tx-1');
+    expect(err).toBeInstanceOf(MppRedeemError);
+    expect(err.message).toContain('do not pay again');
+    expect(err.message).toContain('contact support@cards402.com with the transaction hash tx-1');
+    expect(err.message).not.toContain('Redeem it with');
+    if (receipt) expect(err.message).toContain(receipt);
+  });
+
   it('an ambiguous submit keeps the hash', async () => {
     const err = await charge([challenge], async () => {
       throw Object.assign(new Error('did not finalize'), { txHash: 'tx-maybe' });

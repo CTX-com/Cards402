@@ -204,7 +204,7 @@ export function mppAuthorization(challengeId: string, txHash: string): string {
  * Thrown by mppCharge when the challenge was paid, or might have been, but the
  * card was not collected. There is no order id to resume: GET `url` with the
  * Authorization header from the message before `expiresAt`, or poll
- * `receiptUrl` when it is known.
+ * `receiptUrl` when it is known. After that, contact support with `txHash`.
  */
 export class MppRedeemError extends Cards402Error {
   constructor(
@@ -216,11 +216,18 @@ export class MppRedeemError extends Cards402Error {
     public readonly cause?: unknown,
     public readonly expiresAt?: string,
   ) {
-    super(
-      `${reason}. A payment was or may have been sent, so do not pay again. ` +
-        `Redeem it with GET ${url} and the header Authorization: ${mppAuthorization(challengeId, txHash)}` +
+    const tooLate =
+      Date.parse(expiresAt ?? '') <= Date.now() || reason.includes('challenge_expired');
+    const nextStep = tooLate
+      ? (receiptUrl
+          ? `Poll the receipt at ${receiptUrl}. If that fails, `
+          : 'It can no longer be redeemed, so ') +
+        `contact support@cards402.com with the transaction hash ${txHash}`
+      : `Redeem it with GET ${url} and the header Authorization: ${mppAuthorization(challengeId, txHash)}` +
         (expiresAt ? ` before ${expiresAt}` : '') +
-        (receiptUrl ? `, or poll the receipt at ${receiptUrl}` : ''),
+        (receiptUrl ? `, or poll the receipt at ${receiptUrl}` : '');
+    super(
+      `${reason}. A payment was or may have been sent, so do not pay again. ${nextStep}`,
       'mpp_not_redeemed',
       0,
       { url, challengeId, txHash, receiptUrl, expiresAt },

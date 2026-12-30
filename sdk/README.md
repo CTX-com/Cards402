@@ -161,7 +161,7 @@ A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. 
 
 `checkSorobanTxLanded(hash)` returns `'pending'` for a transaction that is not on the ledger, since it may still land. Pass `expiresAt` (unix seconds) to get `'dropped'` once it no longer can.
 
-`mppCharge` throws `MppRedeemError` when a payment was or may have been sent but the card was not collected. Redeem it with a GET to `err.url` before `err.expiresAt`, or poll `err.receiptUrl` if set:
+`mppCharge` throws `MppRedeemError` when a payment was or may have been sent but the card was not collected. Redeem it with a GET to `err.url` before `err.expiresAt`, or poll `err.receiptUrl` if set. If the deadline has passed or the server answers `challenge_expired`, contact support@cards402.com with `err.txHash`:
 
 ```http
 Authorization: Payment scheme="stellar", challenge="<err.challengeId>", tx_hash="<err.txHash>"
