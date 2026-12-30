@@ -3,7 +3,7 @@
 require('../helpers/env');
 process.env.WATCHER_POLL_INTERVAL_MS = '1';
 
-const { describe, it, beforeEach, mock } = require('node:test');
+const { describe, it, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const { rpc, xdr, Address, Keypair, nativeToScVal } = require('@stellar/stellar-sdk');
 const db = require('../../src/db');
@@ -88,6 +88,61 @@ describe('payment watcher poll loop', () => {
     });
   });
 
+  describe('a first start on an empty database', () => {
+    let health;
+    beforeEach(() => {
+      db.prepare(`DELETE FROM system_state WHERE key LIKE 'stellar%'`).run();
+      mock.method(rpc.Server.prototype, 'getLatestLedger', async () => {
+        throw new Error('XDR Read Error: unknown StellarValueType member for value 3');
+      });
+      health = mock.method(rpc.Server.prototype, 'getHealth', async () => ({ latestLedger: 5000 }));
+    });
+    afterEach(() => mock.restoreAll());
+
+    it('reads from just behind the latest ledger and picks up a payment', async () => {
+      const seen = [];
+      const requests = await run(
+        2,
+        ({ cursor }) => ({
+          events: cursor ? [] : [payment(4950, 1)],
+          cursor: cursorAt(5000),
+          latestLedger: 5000,
+        }),
+        async ({ txid }) => seen.push(txid),
+      );
+      assert.deepEqual(requests, [4900, cursorAt(5000)]);
+      assert.deepEqual(seen, ['tx-4950-1']);
+    });
+
+    it('goes stale if the RPC never gives a ledger', async () => {
+      for (const answer of [{ status: 'healthy' }, null]) {
+        health.mock.mockImplementation(async () => answer);
+        const calls = health.mock.callCount();
+        const stop = startWatcher(
+          async () => {},
+          () => {},
+        );
+        while (health.mock.callCount() < calls + 3) await new Promise((r) => setTimeout(r, 2));
+        stop();
+        assert.ok(read('stellar_start_ledger_at'));
+        assert.equal(read('stellar_start_ledger'), undefined);
+        write('stellar_start_ledger_at', OLD);
+      }
+      assert.ok(!isFresh());
+    });
+
+    it('goes stale if every read after it fails', async () => {
+      const fail = () => {
+        throw new Error('rpc down');
+      };
+      await run(1, fail);
+      assert.ok(read('stellar_start_ledger_at'));
+      write('stellar_start_ledger_at', OLD);
+      await run(3, fail);
+      assert.ok(!isFresh());
+    });
+  });
+
   describe('what counts as progress', () => {
     it('a quiet contract whose cursor moves', async () => {
       await run(3, (_, n) => ({ events: [], cursor: cursorAt(1000 + n), latestLedger: 5000 }));
@@ -111,22 +166,6 @@ describe('payment watcher poll loop', () => {
         },
       );
       assert.equal(handled.length, 6);
-      assert.ok(!isFresh());
-    });
-
-    it('a first start, but not the failed reads that follow it', async () => {
-      db.prepare(`DELETE FROM system_state WHERE key LIKE 'stellar%'`).run();
-      const latest = mock.method(rpc.Server.prototype, 'getLatestLedger', async () => ({
-        sequence: 5000,
-      }));
-      const fail = () => {
-        throw new Error('rpc down');
-      };
-      await run(1, fail);
-      assert.ok(read('stellar_start_ledger_at'));
-      write('stellar_start_ledger_at', OLD);
-      await run(3, fail);
-      latest.mock.restore();
       assert.ok(!isFresh());
     });
 

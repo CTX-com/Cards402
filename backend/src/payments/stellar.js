@@ -82,6 +82,10 @@ function markProgress() {
   ).run(new Date().toISOString());
 }
 
+function hasProgress() {
+  return !!db.prepare(`SELECT 1 FROM system_state WHERE key = 'stellar_start_ledger_at'`).get();
+}
+
 function loadEventCursor() {
   const v = /** @type {any} */ (
     db.prepare(`SELECT value FROM system_state WHERE key = 'stellar_cursor'`).get()
@@ -142,10 +146,14 @@ async function poll(onPayment, log) {
     if (!cursor) {
       sl = loadStartLedger();
       if (!sl) {
-        const latest = await rpcServer.getLatestLedger();
-        sl = Math.max(1, latest.sequence - 100);
+        // Starts the clock, so a watcher whose reads never succeed goes stale.
+        if (!hasProgress()) markProgress();
+        // Not getLatestLedger(): it also decodes the ledger header, which stellar-sdk 15.1 cannot do
+        // for current mainnet ledgers.
+        const { latestLedger } = await rpcServer.getHealth();
+        if (!Number.isInteger(latestLedger)) throw new Error('RPC health has no latest ledger');
+        sl = Math.max(1, latestLedger - 100);
         saveStartLedger(sl);
-        markProgress(); // starts the clock, so a watcher whose reads never succeed goes stale
       }
     }
 
