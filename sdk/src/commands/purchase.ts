@@ -410,7 +410,13 @@ export async function purchaseAndSave(
       const saved = loadSavedOrder(err.orderId);
       if (err.mayBePaid) {
         if (saved) saveOrder({ ...saved, expired: true });
-      } else if (!otherPayment(err.orderId)) clear(err.orderId);
+      } else {
+        // An expired order gets here only if the ledger shows that this tx took nothing.
+        if (saved?.txHash && (err.raw as { reason?: string }).reason !== 'expired') {
+          err.message += ` The payment sent for it was ${saved.txHash}.`;
+        }
+        if (!otherPayment(err.orderId)) clear(err.orderId);
+      }
     }
     // A bare id that only waited taught us nothing worth saving.
     const learned = typeof opts.resume !== 'string' || !(err as ResumableError).mayBePaid;

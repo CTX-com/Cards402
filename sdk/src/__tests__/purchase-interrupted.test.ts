@@ -979,6 +979,14 @@ describe('CLI saved state', () => {
     expect(errors()).not.toContain('No funds were taken');
   });
 
+  it('shows the saved hash of a failed order before clearing it', async () => {
+    save({ orderId: ORDER_ID, phase: 'paid', txHash: 'tx-1' });
+    stubApi({ order: json(200, { phase: 'failed', error: 'supplier unavailable' }) });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+    expect(errors()).toContain('tx-1');
+    expect(saved()).toBeNull();
+  });
+
   it('a new purchase warns about orders that may be paid, and goes ahead', async () => {
     save({ orderId: 'order-paid', phase: 'paid', txHash: 'tx-paid' });
     fs.writeFileSync(
@@ -1456,7 +1464,7 @@ describe('the MCP purchase tool', () => {
       await buy();
       expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
       stubApi({ order: json(200, { phase }) });
-      await check();
+      expect((await check()).text).toContain('tx-new');
       expect(loadSavedOrder(ORDER_ID)).toBeNull();
     },
   );

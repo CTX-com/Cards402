@@ -604,6 +604,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);
       }
+      const txHash = loadSavedOrder(order_id)?.txHash;
+      if (txHash && ['failed', 'refunded', 'rejected'].includes(order.phase)) {
+        lines.push(`Payment tx: ${txHash}`);
+      }
       const saved = await reviewSavedOrder(order_id, order.phase);
       if (saved?.expired) {
         lines.push(`Note: ${expiredNote(saved)}`);
