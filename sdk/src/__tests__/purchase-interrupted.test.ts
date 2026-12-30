@@ -7,10 +7,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
-const handlers = vi.hoisted(() => [] as Array<(req: unknown) => Promise<unknown>>);
+type Handler = (req: unknown, extra: { signal: AbortSignal }) => Promise<unknown>;
+const handlers = vi.hoisted(() => [] as Handler[]);
 vi.mock('@modelcontextprotocol/sdk/server/index.js', () => ({
   Server: class {
-    setRequestHandler(_schema: unknown, handler: (req: unknown) => Promise<unknown>) {
+    setRequestHandler(_schema: unknown, handler: Handler) {
       handlers.push(handler);
     }
   },
@@ -984,19 +985,27 @@ describe('CLI saved state', () => {
 });
 
 describe('the MCP purchase tool', () => {
-  const call = async (name: string, args: object) => {
+  const call = async (name: string, args: object, signal = new AbortController().signal) => {
     vi.stubEnv('CARDS402_API_KEY', 'test-key');
     vi.stubEnv('CARDS402_BASE_URL', API);
     vi.stubEnv('OWS_WALLET_NAME', 'w');
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     await import('../mcp');
-    const result = (await handlers[1]!({
-      params: { name, arguments: args },
-    })) as { isError: boolean; content: Array<{ text: string }> };
+    const request = { params: { name, arguments: args } };
+    const result = (await handlers[1]!(request, { signal })) as {
+      isError: boolean;
+      content: Array<{ text: string }>;
+    };
     return { isError: result.isError, text: result.content[0]!.text };
   };
-  const buy = () => call('purchase_vcc', { amount_usdc: '10.00', payment_asset: 'xlm' });
+  const args = { amount_usdc: '10.00', payment_asset: 'xlm' };
+  const buy = (extra: object = {}, signal?: AbortSignal) =>
+    call('purchase_vcc', { ...args, ...extra }, signal);
+  const check = (signal?: AbortSignal) => call('check_order', { order_id: ORDER_ID }, signal);
+  const creates = () =>
+    vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST').length;
+  const newOrder = json(201, { order_id: 'order-2', payment: PAYMENT });
 
   it('names the order and says not to buy again when it may be paid', async () => {
     stubApi({ order: json(429, { error: 'too_many_failed_auth_attempts' }) });
@@ -1030,7 +1039,6 @@ describe('the MCP purchase tool', () => {
   });
 
   it('check_order clears a paid order with the card, and keeps one that expired', async () => {
-    const check = () => call('check_order', { order_id: ORDER_ID });
     const note = 'Payment window expired. No funds were taken.';
     stubApi();
     await buy();
@@ -1045,6 +1053,107 @@ describe('the MCP purchase tool', () => {
     expect(loadSavedOrder(ORDER_ID)).toBeNull();
     stubApi({ order: json(200, { phase: 'expired', note }) });
     expect((await check()).text).toContain(note);
+  });
+
+  it('check_order says how to finish an order that took no payment', async () => {
+    vi.mocked(submitSorobanTx).mockRejectedValueOnce(submitError({ failedTxHash: 'tx-failed' }));
+    stubApi();
+    await buy();
+    stubApi({ order: awaitingPayment });
+    const { text } = await check();
+    expect(text).toContain('No payment was taken');
+    expect(text).toContain(`npx cards402 purchase --resume ${ORDER_ID}`);
+    stubApi({ order: json(200, { phase: 'expired', note: 'over' }) });
+    expect((await check()).text).toContain('Note: over');
+    expect(loadSavedOrder(ORDER_ID)).toBeNull();
+  });
+
+  it('leads to a card that was issued after the client gave up', async () => {
+    const client = new AbortController();
+    vi.mocked(submitSorobanTx).mockImplementationOnce(async () => {
+      client.abort();
+      return 'tx-new';
+    });
+    stubApi({ stream: ready });
+    await buy({}, client.signal);
+    expect(loadSavedOrder(ORDER_ID)).toMatchObject({ txHash: 'tx-new', mayBePaid: true });
+
+    stubApi({ order: json(200, { order_id: ORDER_ID, phase: 'ready', card: CARD }) });
+    const again = await buy();
+    expect(again.isError).toBe(true);
+    expect(again.text).toContain(ORDER_ID);
+    expect(again.text).toContain('phase: ready');
+    expect(again.text).toContain('check_order');
+    expect(creates()).toBe(0);
+
+    await check(client.signal);
+    expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
+    expect((await check()).text).toContain(CARD.number);
+    expect(loadSavedOrder(ORDER_ID)).toBeNull();
+    expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+  });
+
+  describe('with an earlier order that may be paid', () => {
+    const status = (phase: string) =>
+      json(200, { order_id: ORDER_ID, phase, updated_at: new Date(0).toISOString() });
+    beforeEach(async () => {
+      stubApi({ order: json(429, {}) });
+      await buy();
+      vi.mocked(submitSorobanTx).mockClear();
+    });
+
+    it.each(['awaiting_payment', 'processing', 'pending_recovery'])(
+      'does not buy while it is %s, unless asked to',
+      async (phase) => {
+        stubApi({ create: newOrder, order: status(phase), stream: ready });
+        const { isError, text } = await buy();
+        expect(isError).toBe(true);
+        expect(text).toContain(`Order ${ORDER_ID}`);
+        expect(text).toContain(`phase: ${phase}`);
+        expect(text).toContain('check_order');
+        expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+
+        expect((await buy({ buy_another: true })).text).toContain('Virtual Visa Card Ready');
+        expect(creates()).toBe(1);
+        expect(loadSavedOrder(ORDER_ID)).not.toBeNull();
+      },
+    );
+
+    it('does not buy when its status cannot be checked', async () => {
+      stubApi({ create: newOrder, order: json(401, {}), stream: ready });
+      const { isError, text } = await buy();
+      expect(isError).toBe(true);
+      expect(text).toContain('could not be checked');
+      expect(text).toContain('buy_another');
+      expect(creates()).toBe(0);
+    });
+
+    it.each(['failed', 'refunded', 'rejected'])('clears it and buys once %s', async (phase) => {
+      stubApi({ create: newOrder, order: status(phase), stream: ready });
+      expect((await buy()).text).toContain('Virtual Visa Card Ready');
+      expect(loadSavedOrder(ORDER_ID)).toBeNull();
+    });
+
+    it('keeps it as evidence once expired, and buys', async () => {
+      stubApi({ create: newOrder, order: status('expired'), stream: ready });
+      const { text } = await buy();
+      expect(text).toContain('Virtual Visa Card Ready');
+      expect(text).toContain('support@cards402.com');
+      expect(loadSavedOrder(ORDER_ID)).toMatchObject({ txHash: 'tx-new', expired: true });
+
+      expect((await buy()).text).not.toContain(ORDER_ID);
+      expect(submitSorobanTx).toHaveBeenCalledTimes(2);
+    });
+
+    it('buys once the ledger shows that it took no payment', async () => {
+      const state = { orderId: ORDER_ID, phase: 'unpaid', mayBePaid: true, txHash: 'tx-1' };
+      const file = path.join(tmpDir, `order-${ORDER_ID}.json`);
+      fs.writeFileSync(file, JSON.stringify({ ...state, txExpiresAt: EXPIRES }));
+      const order = status('awaiting_payment');
+      stubApi({ create: newOrder, order, stream: ready, horizon: text(404, '') });
+      expect((await check()).text).toContain('No payment was taken');
+      expect((await buy()).text).toContain('Virtual Visa Card Ready');
+    });
   });
 
   it('has the hash on disk before the send, and clears it with the card', async () => {

@@ -6,7 +6,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createOWSWallet, getOWSPublicKey, getOWSBalance, addUsdcTrustlineOWS } from './ows';
-import { clearOrder, loadSavedOrder, purchaseAndSave } from './commands/purchase';
+import { clearOrder, openPayments, purchaseAndSave, reviewSavedOrder } from './commands/purchase';
 import { Cards402Client } from './client';
 import { ResumableError } from './errors';
 // Audit A-38: version string imported from package.json instead of hardcoded.
@@ -57,6 +57,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               "Payment asset: 'auto' (default — picks USDC if the wallet has enough, else XLM), 'usdc', or 'xlm'.",
           },
+          buy_another: {
+            type: 'boolean',
+            description:
+              'Buy a new card even though an earlier order may already be paid and is unfinished. Default: false.',
+          },
         },
         required: ['amount_usdc'],
       },
@@ -98,7 +103,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+const expiredNote = ({ orderId, txHash }: { orderId: string; txHash?: string }) =>
+  `The payment window of order ${orderId} expired, but a payment may have been taken${txHash ? ` (tx: ${txHash})` : ''}. ` +
+  `Do not pay again; contact support@cards402.com with the order id${txHash ? ' and this hash' : ''}.`;
+
+const resumeCommand = (orderId: string) =>
+  "Finish it from a shell that has this server's CARDS402_* and OWS_* environment variables:\n" +
+  `  npx cards402 purchase --resume ${orderId}`;
+
+server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   const { name, arguments: args } = request.params;
 
   if (name === 'setup_wallet') {
@@ -395,13 +408,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
+    const autoPickNotes: string[] = [];
+    const unfinished = rawArgs.buy_another === true ? [] : openPayments();
+    for (const { orderId } of unfinished) {
+      let text: string;
+      try {
+        const client = new Cards402Client({ apiKey: API_KEY, baseUrl: BASE_URL });
+        const order = await client.getOrder(orderId);
+        const saved = await reviewSavedOrder(orderId, order.phase);
+        if (saved?.expired) autoPickNotes.push(expiredNote(saved));
+        if (!saved || saved.expired || saved.mayBePaid === false) continue;
+        text =
+          `Order ${orderId} from an earlier purchase may already be paid (phase: ${order.phase}), so no new card was bought. ` +
+          'Call check_order with this order_id to follow it and collect the card.';
+      } catch (err) {
+        const message = err instanceof Error ? err.message.slice(0, 200) : 'unknown error';
+        text =
+          `Order ${orderId} from an earlier purchase may already be paid, but its status could not be checked (${message}), so no new card was bought. ` +
+          'Try again, or call check_order with this order_id.';
+      }
+      text += ' To buy another card anyway, call purchase_vcc with buy_another: true.';
+      return { content: [{ type: 'text', text }], isError: true };
+    }
+
     // Pre-purchase balance check. Also resolves payment_asset when the
     // caller asked for 'auto': pick USDC if the wallet holds enough,
     // else fall back to XLM. Matches the CLI's `purchase --asset auto`
     // behaviour at sdk/src/commands/purchase.ts:184 so agents see the
     // same resolution logic regardless of which surface they use.
     let payment_asset: 'usdc' | 'xlm';
-    const autoPickNotes: string[] = [];
 
     try {
       const balance = await getOWSBalance(OWS_WALLET_NAME, OWS_VAULT_PATH);
@@ -510,6 +545,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           baseUrl: BASE_URL,
         },
         payment_asset,
+        signal,
       );
 
       return {
@@ -545,9 +581,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         : `\n\nOrder ID: ${err.orderId}\n` +
           (err.mayBePaid
             ? 'Call check_order with this order_id to follow the order and collect the card.'
-            : 'There is nothing to collect yet, and no need for a new order. Finish this one from a ' +
-              "shell that has this server's CARDS402_* and OWS_* environment variables:\n" +
-              `  npx cards402 purchase --resume ${err.orderId}`);
+            : 'There is nothing to collect yet, and no need for a new order. ' +
+              resumeCommand(err.orderId));
       return {
         content: [{ type: 'text', text: `Error purchasing card: ${message}${nextStep}` }],
         isError: true,
@@ -585,7 +620,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         lines.push(`  CVV:    ${order.card.cvv}`);
         lines.push(`  Expiry: ${order.card.expiry}`);
         lines.push(`  Brand:  ${order.card.brand ?? 'Visa'}`);
-        clearOrder(order_id);
+        if (!signal.aborted) clearOrder(order_id);
       }
       if (order.error) {
         lines.push('');
@@ -594,12 +629,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (order.refund) {
         lines.push(`Refund txid: ${order.refund.stellar_txid}`);
       }
-      const sentTx = order.phase === 'expired' && loadSavedOrder(order_id)?.txHash;
-      if (sentTx) {
-        lines.push(
-          `Note: The payment window expired, but a payment may have been taken (tx: ${sentTx}). ` +
-            'Do not pay again; contact support@cards402.com with the order id and this hash.',
-        );
+      const saved = await reviewSavedOrder(order_id, order.phase);
+      if (saved?.expired) {
+        lines.push(`Note: ${expiredNote(saved)}`);
+      } else if (order.phase === 'awaiting_payment' && saved?.mayBePaid === false) {
+        lines.push(`Note: No payment was taken for this order. ${resumeCommand(order_id)}`);
       } else if (order.note) {
         lines.push(`Note: ${order.note}`);
       }
