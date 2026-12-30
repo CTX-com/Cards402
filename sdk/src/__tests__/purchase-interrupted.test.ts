@@ -1134,6 +1134,78 @@ describe('CLI saved state', () => {
       stubApi({ order: json(401, { error: 'invalid_api_key' }) });
       expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
       expect(errors()).toContain('may have been made with a different API key');
+
+      save({ orderId: ORDER_ID, phase: 'paid', txHash: 'tx-1' });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(saved()).toMatchObject({ txHash: 'tx-1' });
+      expect(saved()!.keyFingerprint).toBeUndefined();
+      expect(saved()!.walletName).toBeUndefined();
+    });
+
+    const paid = { orderId: ORDER_ID, phase: 'paid', txHash: 'tx-1', asset: 'xlm' };
+    it.each([
+      [
+        'a bare id that awaits approval',
+        undefined,
+        { order: json(200, { phase: 'awaiting_approval' }) },
+        true,
+      ],
+      [
+        'an older record, after a timeout',
+        paid,
+        { order: awaitingPayment, stream: text(200, '') },
+        true,
+      ],
+      [
+        'an older record, after a 401',
+        paid,
+        { order: awaitingPayment, stream: json(401, {}) },
+        false,
+      ],
+    ])('keeps using the same key for %s', async (_n, record, first, remembered) => {
+      vi.stubEnv('OWS_WALLET_NAME', 'w');
+      vi.stubEnv('CARDS402_BASE_URL', 'https://env.test/v1');
+      if (record) save(record);
+      stubApi(first);
+      expect(await purchaseCommand(['--resume', ORDER_ID, '--asset', 'xlm'])).toBe(1);
+      expect(apiRequests()).toEqual(['api.test test-key']);
+      expect(!!saved()!.keyFingerprint).toBe(remembered);
+
+      stubApi({ order: awaitingPayment, stream: ready });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(apiRequests()).toEqual(['api.test test-key']);
+    });
+
+    it('uses the key from the environment when the config file has none', async () => {
+      const file = path.join(tmpDir, 'config.json');
+      fs.writeFileSync(file, JSON.stringify({ api_url: API, wallet_name: 'w' }));
+      await interrupt();
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(apiRequests()).toEqual(['api.test env-key']);
+    });
+
+    it('asks for the passphrase that the order was bought with', async () => {
+      vi.stubEnv('CARDS402_API_KEY', 'test-key');
+      vi.stubEnv('W_PASS', 'fake-passphrase');
+      vi.stubEnv('FLAG_PASS', 'fake-passphrase');
+      configure({ passphrase_env: 'W_PASS' });
+      for (const [flags, name] of [
+        [[], 'W_PASS'],
+        [['--passphrase-env', 'FLAG_PASS'], 'FLAG_PASS'],
+      ] as const) {
+        vi.stubEnv(name, 'fake-passphrase');
+        await interrupt('--wallet-name', 'other', ...flags);
+        expect(fs.readFileSync(path.join(tmpDir, `order-${ORDER_ID}.json`), 'utf8')).toContain(
+          name,
+        );
+        vi.stubEnv(name, '');
+        stderr.mock.calls.length = 0;
+        expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(2);
+        expect(errors()).toContain(name);
+      }
+      vi.stubEnv('W_PASS', 'fake-passphrase');
+      const flags = ['--passphrase-env', 'W_PASS'];
+      expect(await purchaseCommand(['--resume', ORDER_ID, ...flags])).toBe(0);
     });
 
     it('saves neither the key nor the passphrase', async () => {

@@ -26,7 +26,7 @@ import {
   type PurchaseProgress,
 } from '../ows';
 import type { OrderPhase } from '../client';
-import { ResumableError, OrderFailedError } from '../errors';
+import { ResumableError, OrderFailedError, WaitTimeoutError } from '../errors';
 import { MAX_TX_LIFETIME_S } from '../soroban';
 
 interface PurchaseArgs {
@@ -135,6 +135,7 @@ function orderFile(orderId: string): string {
  * - `vaultPath`:  the vault of that wallet, if one was set.
  * - `apiUrl`:     the API that the order was made on.
  * - `keyFingerprint`: which API key made it. Not in the records of older versions.
+ * - `passphraseEnv`: the name of the environment variable with the wallet's passphrase.
  * - `expired`:    the order expired although a payment may have been taken. Kept
  *                 as evidence; resuming can only fail.
  * - `savedAt`:    ISO-8601 of the save.
@@ -150,6 +151,7 @@ export interface LastOrderState {
   vaultPath?: string;
   apiUrl?: string;
   keyFingerprint?: string;
+  passphraseEnv?: string;
   expired?: boolean;
   savedAt?: string;
 }
@@ -239,6 +241,7 @@ function readOrder(locate: () => string): LastOrderState | null {
         apiUrl: typeof parsed.apiUrl === 'string' ? parsed.apiUrl : undefined,
         keyFingerprint:
           typeof parsed.keyFingerprint === 'string' ? parsed.keyFingerprint : undefined,
+        passphraseEnv: typeof parsed.passphraseEnv === 'string' ? parsed.passphraseEnv : undefined,
         expired: parsed.expired === true || undefined,
         asset: asset === 'usdc' || asset === 'xlm' || asset === null ? asset : undefined,
         savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : undefined,
@@ -342,7 +345,7 @@ export function clearOrder(orderId: string): void {
  * aborts the order is kept, as nobody receives the outcome.
  */
 export async function purchaseAndSave(
-  opts: PurchaseCardOwsOpts,
+  opts: PurchaseCardOwsOpts & { passphraseEnv?: string },
   asset: 'usdc' | 'xlm' | null,
   signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<typeof purchaseCardOWS>>> {
@@ -354,13 +357,19 @@ export async function purchaseAndSave(
   let recorded = typeof opts.resume === 'object';
   const save = (from: PurchaseProgress | ResumableError) => {
     const { orderId, phase, txHash, txExpiresAt, mayBePaid } = from;
-    const { walletName, vaultPath } = opts;
-    // A resume may be using another key than the one that made the order.
-    const { apiUrl, keyFingerprint: key } = opts.resume
-      ? (loadSavedOrder(orderId) ?? {})
-      : { apiUrl: opts.baseUrl, keyFingerprint: keyFingerprint(opts.apiKey) };
-    const payment = { orderId, phase, txHash, txExpiresAt, mayBePaid, asset };
-    recorded = saveOrder({ ...payment, walletName, vaultPath, apiUrl, keyFingerprint: key });
+    // With any other cause, the server may not have accepted the key of this resume.
+    const { cause } = from as Partial<ResumableError>;
+    const accepted = !opts.resume || !cause || cause instanceof WaitTimeoutError;
+    const origin = accepted
+      ? {
+          walletName: opts.walletName,
+          vaultPath: opts.vaultPath,
+          passphraseEnv: opts.passphraseEnv,
+          apiUrl: opts.baseUrl,
+          keyFingerprint: keyFingerprint(opts.apiKey),
+        }
+      : loadSavedOrder(orderId);
+    recorded = saveOrder({ ...origin, orderId, phase, txHash, txExpiresAt, mayBePaid, asset });
     knownHash = txHash;
   };
   const clear = (orderId: string) => {
@@ -538,8 +547,8 @@ export async function purchaseCommand(argv: string[]): Promise<number> {
   const wallet = saved?.walletName;
   const fits = <T extends { wallet_name?: string }>(c: T | null) =>
     c && (!wallet || c.wallet_name === wallet) ? c : null;
-  const madeOrder = <T extends { api_key: string }>(c: T | null) =>
-    c && keyFingerprint(c.api_key) === saved?.keyFingerprint ? c : null;
+  const madeOrder = <T extends { api_key?: string }>(c: T | null) =>
+    c?.api_key && keyFingerprint(c.api_key) === saved?.keyFingerprint ? c : null;
   const fromFile = madeOrder(loadCards402Config());
   const serverKey = process.env.CARDS402_API_KEY;
   const fromServer =
@@ -598,7 +607,8 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
   // CLI overrides. The passphrase value is read from process.env at call
   // time; only the env var NAME is ever stored in config.
   const vaultPath = args.vaultPath ?? (saved?.keyFingerprint ? saved.vaultPath : config.vault_path);
-  const passphraseEnv = args.passphraseEnv ?? config.passphrase_env;
+  const passphraseEnv =
+    args.passphraseEnv ?? (saved?.keyFingerprint ? saved.passphraseEnv : config.passphrase_env);
   const passphrase = passphraseEnv ? process.env[passphraseEnv] : undefined;
   if (passphraseEnv && !passphrase) {
     process.stderr.write(
@@ -675,14 +685,20 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
   }
 
   try {
+    // A config file without a key leaves it to the environment.
+    const { apiKey = '', baseUrl } = resolveCredentials({
+      apiKey: config.api_key,
+      baseUrl: config.api_url,
+    });
     const card = await purchaseAndSave(
       {
-        apiKey: config.api_key,
-        baseUrl: config.api_url,
+        apiKey,
+        baseUrl,
         walletName,
         // amount is unused on resume but the type requires it; pass '0' safely.
         amountUsdc: args.amount ?? '0',
         passphrase,
+        passphraseEnv,
         vaultPath,
         resume,
       },

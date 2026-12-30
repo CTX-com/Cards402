@@ -514,6 +514,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
           walletName: OWS_WALLET_NAME,
           amountUsdc: amount_usdc,
           passphrase: OWS_WALLET_PASSPHRASE,
+          passphraseEnv: OWS_WALLET_PASSPHRASE ? 'OWS_WALLET_PASSPHRASE' : undefined,
           vaultPath: OWS_VAULT_PATH,
           baseUrl: BASE_URL,
         },
