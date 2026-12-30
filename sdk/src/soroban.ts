@@ -144,7 +144,8 @@ export async function buildContractPaymentTx(
     networkPassphrase: opts.networkPassphrase,
   })
     .addOperation(op)
-    .setTimeout(180)
+    // Shorter than submitSorobanTx's 120s poll, so a tx it reports as missing can no longer land.
+    .setTimeout(90)
     .build();
 
   const sim = await server.simulateTransaction(raw);
@@ -154,6 +155,11 @@ export async function buildContractPaymentTx(
 
   const prepared = rpc.assembleTransaction(raw, sim).build();
   return { tx: prepared, server };
+}
+
+// Not `txHash`: that marks a payment that may still land.
+function failedOnChain(hash: string, message: string): Error {
+  return Object.assign(new Error(message), { failedTxHash: hash });
 }
 
 /**
@@ -180,14 +186,14 @@ export async function submitSorobanTx(
   // sendTransaction is idempotent for the same envelope. Three cases we
   // retry explicitly:
   //   - TRY_AGAIN_LATER: RPC is congested, re-send after a short wait
-  //   - thrown network error (fetch/DNS/TCP): the request never reached
-  //     the RPC, safe to retry
+  //   - thrown network error (fetch/DNS/TCP): the RPC may or may not have
+  //     the envelope; re-sending the same one is safe
   //   - DUPLICATE is treated as "already in flight" — fall through to
   //     the polling loop below instead of looping forever
   // Up to 5 total attempts with 1.5s spacing covers typical RPC drops.
   const MAX_SEND_ATTEMPTS = 5;
   let send: Awaited<ReturnType<typeof server.sendTransaction>> | undefined;
-  let sendErr: unknown;
+  let responseLost = false;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++) {
     try {
       send = await server.sendTransaction(tx);
@@ -197,7 +203,7 @@ export async function submitSorobanTx(
           continue;
         }
         throw new Error(
-          `Soroban network congested — sendTransaction returned TRY_AGAIN_LATER after ${MAX_SEND_ATTEMPTS} attempts. Retry the purchase in a minute.`,
+          `Soroban network congested — sendTransaction returned TRY_AGAIN_LATER after ${MAX_SEND_ATTEMPTS} attempts. Try again in a minute.`,
         );
       }
       if (send.status === 'ERROR') {
@@ -220,7 +226,6 @@ export async function submitSorobanTx(
       // out of the retry loop and poll for finalization.
       break;
     } catch (err) {
-      sendErr = err;
       // If the thrown error is structured (TRY_AGAIN_LATER, ERROR) let it
       // propagate directly. Otherwise assume it was a transient network
       // failure and retry.
@@ -230,21 +235,16 @@ export async function submitSorobanTx(
           (err.message.startsWith('Soroban network congested') ||
             err.message.startsWith('Soroban sendTransaction error')))
       ) {
+        // If an earlier send lost its response, that copy may have been accepted: poll for it.
+        if (responseLost) break;
         throw err;
       }
-      if (attempt >= MAX_SEND_ATTEMPTS - 1) {
-        throw new Error(
-          `Soroban sendTransaction failed after ${MAX_SEND_ATTEMPTS} attempts: ${(err as Error)?.message ?? String(err)}`,
-        );
-      }
+      responseLost = true;
+      if (attempt >= MAX_SEND_ATTEMPTS - 1) break;
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
-  if (!send) {
-    throw new Error(
-      `Soroban sendTransaction produced no result: ${(sendErr as Error)?.message ?? 'unknown error'}`,
-    );
-  }
+  const hash = send?.hash ?? tx.hash().toString('hex');
 
   // Poll for finalization. 120s deadline (was 60s) so we don't bail on
   // mainnet RPC under modest backpressure. Each poll is cheap; the cost
@@ -272,36 +272,33 @@ export async function submitSorobanTx(
   const deadline = Date.now() + POLL_DEADLINE_MS;
   while (Date.now() < deadline) {
     try {
-      const status = await server.getTransaction(send.hash);
-      if (status.status === 'SUCCESS') return send.hash;
+      const status = await server.getTransaction(hash);
+      if (status.status === 'SUCCESS') return hash;
       if (status.status === 'FAILED') {
-        throw new Error(`Soroban transaction ${send.hash} failed on-chain`);
+        throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain`);
       }
       // NOT_FOUND (or any transient non-terminal status): keep polling.
     } catch (pollErr: unknown) {
       // Re-raise our own terminal throws so they escape the loop.
-      if (
-        pollErr instanceof Error &&
-        pollErr.message.startsWith(`Soroban transaction ${send.hash}`)
-      ) {
+      if (pollErr instanceof Error && pollErr.message.startsWith(`Soroban transaction ${hash}`)) {
         throw pollErr;
       }
       // "Bad union switch" = XDR version mismatch between SDK and RPC.
       // The TX was accepted by sendTransaction; confirm via Horizon instead.
       if (String((pollErr as Error)?.message || '').includes('Bad union switch')) {
         try {
-          const horizonResp = await fetch(`${horizonUrl}/transactions/${send.hash}`);
+          const horizonResp = await fetch(`${horizonUrl}/transactions/${hash}`);
           if (horizonResp.ok) {
             const horizonData = (await horizonResp.json()) as { successful: boolean };
-            if (horizonData.successful) return send.hash;
+            if (horizonData.successful) return hash;
             // Horizon can see it and it failed — terminal, no recovery.
-            throw new Error(`Soroban transaction ${send.hash} failed on-chain (Horizon)`);
+            throw failedOnChain(hash, `Soroban transaction ${hash} failed on-chain (Horizon)`);
           }
         } catch (horizonErr) {
           // Re-raise our own terminal Horizon throws
           if (
             horizonErr instanceof Error &&
-            horizonErr.message.startsWith(`Soroban transaction ${send.hash}`)
+            horizonErr.message.startsWith(`Soroban transaction ${hash}`)
           ) {
             throw horizonErr;
           }
@@ -317,15 +314,16 @@ export async function submitSorobanTx(
   // Horizon what actually happened to the tx — it's the authoritative
   // record of what hit a ledger, independent of Soroban RPC's state.
   try {
-    const horizonResp = await fetch(`${horizonUrl}/transactions/${send.hash}`);
+    const horizonResp = await fetch(`${horizonUrl}/transactions/${hash}`);
     if (horizonResp.ok) {
       const horizonData = (await horizonResp.json()) as { successful: boolean };
-      if (horizonData.successful) return send.hash;
+      if (horizonData.successful) return hash;
       // Tx landed and failed. No recovery path — throw without txHash
       // so the caller propagates the error instead of waiting on a card
       // that will never come.
-      throw new Error(
-        `Soroban transaction ${send.hash} applied on-chain but failed — no card will be credited. Retry the purchase.`,
+      throw failedOnChain(
+        hash,
+        `Soroban transaction ${hash} applied on-chain but failed — no payment was taken`,
       );
     }
     if (horizonResp.status === 404) {
@@ -343,9 +341,9 @@ export async function submitSorobanTx(
       // would be incorrect because the sequence was consumed by the
       // failed tx).
       const droppedErr = new Error(
-        `Soroban transaction ${send.hash} was accepted by the RPC but never applied on the ledger within ${POLL_DEADLINE_MS / 1000}s — the network rejected it pre-apply. Retry the purchase.`,
+        `Soroban transaction ${hash} was submitted but never applied on the ledger within ${POLL_DEADLINE_MS / 1000}s — the network dropped it pre-apply`,
       ) as Error & { txHash: string; dropped: true };
-      droppedErr.txHash = send.hash;
+      droppedErr.txHash = hash;
       droppedErr.dropped = true;
       throw droppedErr;
     }
@@ -353,7 +351,7 @@ export async function submitSorobanTx(
     // Re-raise our own terminal Horizon throws; swallow network errors.
     if (
       horizonErr instanceof Error &&
-      horizonErr.message.startsWith(`Soroban transaction ${send.hash}`)
+      horizonErr.message.startsWith(`Soroban transaction ${hash}`)
     ) {
       throw horizonErr;
     }
@@ -368,9 +366,9 @@ export async function submitSorobanTx(
   // whether the tx landed, so attach txHash and let purchaseCardOWS
   // give the cards402 backend watcher a chance to credit the order.
   const err = new Error(
-    `Soroban transaction ${send.hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable`,
+    `Soroban transaction ${hash} did not finalize within ${POLL_DEADLINE_MS / 1000}s and Horizon is unreachable`,
   );
-  (err as Error & { txHash?: string }).txHash = send.hash;
+  (err as Error & { txHash?: string }).txHash = hash;
   throw err;
 }
 

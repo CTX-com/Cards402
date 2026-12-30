@@ -20,8 +20,8 @@
 // waitForCard. Every other case must propagate the error.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { submitSorobanTx } from '../soroban';
-import type { Transaction } from '@stellar/stellar-sdk';
+import { buildContractPaymentTx, submitSorobanTx } from '../soroban';
+import { Account, Networks, rpc, type Transaction } from '@stellar/stellar-sdk';
 
 // Minimal mock Transaction — submitSorobanTx only passes it through to
 // server.sendTransaction, which our mock doesn't care about.
@@ -188,4 +188,63 @@ describe('submitSorobanTx — NOT_FOUND timeout then Horizon', () => {
     // This is the ONLY case where we want the fall-through to waitForCard.
     expect(res.error!.txHash).toBe('HASH_ABC');
   });
+});
+
+describe('submitSorobanTx — lost send responses', () => {
+  const HASH = 'ab'.repeat(32);
+  const tx = { hash: () => Buffer.from(HASH, 'hex') } as unknown as Transaction;
+  const submit = (server: MockServer) =>
+    runAndSettle(submitSorobanTx(tx, server as unknown as Parameters<typeof submitSorobanTx>[1]));
+
+  it('finds a payment that landed although every send lost its response', async () => {
+    const server = makeServer([{ status: 'SUCCESS' }]);
+    server.sendTransaction.mockRejectedValue(new Error('socket hang up'));
+    expect((await submit(server)).value).toBe(HASH);
+  });
+
+  it('does not trust a rejection that follows a lost response', async () => {
+    const server = makeServer([{ status: 'SUCCESS' }]);
+    server.sendTransaction
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValue({ status: 'ERROR', hash: HASH });
+    expect((await submit(server)).value).toBe(HASH);
+  });
+
+  it('keeps the hash when the outcome cannot be found out', async () => {
+    const server = makeServer([new Error('rpc down')]);
+    server.sendTransaction.mockRejectedValue(new Error('rpc down'));
+    global.fetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+    expect((await submit(server)).error).toMatchObject({ txHash: HASH });
+  });
+
+  it('still throws a plain rejection without a hash when nothing was lost', async () => {
+    const server = makeServer([]);
+    server.sendTransaction.mockResolvedValue({ status: 'ERROR', hash: HASH });
+    const { error } = await submit(server);
+    expect(error!.message).toContain('sendTransaction error');
+    expect(error!.txHash).toBeUndefined();
+  });
+});
+
+it('a payment tx expires before the 120s poll gives up on it', async () => {
+  const from = 'GA3LSASMTRHWUKOUJ4VXQS6NT2S5GUHZO76MW2CZUQUWC7LSXQROAMGU';
+  vi.spyOn(rpc.Server.prototype, 'getAccount').mockResolvedValue(new Account(from, '1'));
+  const simulate = vi
+    .spyOn(rpc.Server.prototype, 'simulateTransaction')
+    .mockRejectedValue(new Error('stop here'));
+  await expect(
+    buildContractPaymentTx({
+      contractId: 'CB2JZVAJYFJZV4FMVTE2QCSF7EZKQ6SQB44JKON24WHZPRO43HRKUSA3',
+      fn: 'pay_xlm',
+      fromPublicKey: from,
+      amountStroops: 1n,
+      orderId: 'o',
+      networkPassphrase: Networks.TESTNET,
+    }),
+  ).rejects.toThrow('stop here');
+  const { maxTime } = (simulate.mock.calls[0]![0] as Transaction).timeBounds!;
+  const secondsLeft = Number(maxTime) - Date.now() / 1000;
+  expect(secondsLeft).toBeGreaterThan(60);
+  expect(secondsLeft).toBeLessThan(120);
+  vi.restoreAllMocks();
 });
