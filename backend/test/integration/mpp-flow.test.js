@@ -13,6 +13,7 @@
 // 202 test path doesn't take 10 seconds.
 require('../helpers/env');
 process.env.MPP_SYNC_WAIT_MS = '1500';
+delete process.env.MPP_CHALLENGE_RATE_LIMIT; // exercise the production default
 
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -25,7 +26,7 @@ const { xdr, Address, nativeToScVal, Keypair, StrKey } = require('@stellar/stell
 // the app loads via the request helper below.
 process.env.RECEIVER_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 7));
 
-const { request, db } = require('../helpers/app');
+const { request, newClient, db } = require('../helpers/app');
 const verifyModule = require('../../src/mpp/verify');
 
 // ── Stellar SDK stub scaffolding ─────────────────────────────────────
@@ -183,6 +184,38 @@ describe('MPP happy path — 402 then 200 with card', () => {
     assert.ok(row.redeemed_at);
     assert.equal(row.redeemed_tx_hash, txHash);
     assert.equal(row.order_id, res.body.order_id);
+  });
+});
+
+describe('MPP rate limits', () => {
+  it('a paid retry succeeds after the challenge budget for its IP is spent', async () => {
+    const client = newClient();
+    const { body: challenge } = await client.get('/v1/cards/visa/10.00');
+    let status;
+    for (let i = 0; i < 30; i++) status = (await client.get('/v1/cards/visa/10.00')).status;
+    assert.equal(status, 429);
+
+    const txHash = 'ab'.repeat(32);
+    const responses = {};
+    verifyModule._setRpcServer(makeRpcStub(responses));
+    verifyModule._setHandlePayment(stubHandlePayment);
+    const redeem = () =>
+      client
+        .get('/v1/cards/visa/10.00')
+        .set(
+          'Authorization',
+          `Payment scheme="stellar", challenge="${challenge.challenge_id}", tx_hash="${txHash}"`,
+        );
+
+    assert.equal((await redeem()).status, 425);
+    responses[txHash] = mockUsdcTx({
+      challengeId: challenge.challenge_id,
+      amount: '10.00',
+      receiverContract: process.env.RECEIVER_CONTRACT_ID,
+    });
+    const paid = await redeem();
+    assert.equal(paid.status, 200);
+    assert.equal(paid.body.card.number, STUB_CARD.number);
   });
 });
 

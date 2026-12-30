@@ -110,6 +110,16 @@ describe('GET /v1/cards/visa/:amount — 402 challenge', () => {
     assert.equal(res.status, 402);
   });
 
+  it('records the proxy-reported client IP, not one the client claims', async () => {
+    const res = await request
+      .get('/v1/cards/visa/10.00')
+      .set('X-Forwarded-For', '1.2.3.4, 203.0.113.7');
+    const row = db
+      .prepare(`SELECT client_ip FROM mpp_challenges WHERE id = ?`)
+      .get(res.body.challenge_id);
+    assert.equal(row.client_ip, '203.0.113.7');
+  });
+
   it('sets Cache-Control: no-store on the 402', async () => {
     const res = await request.get('/v1/cards/visa/1.00');
     assert.equal(res.headers['cache-control'], 'no-store');

@@ -28,12 +28,28 @@ const { waitForDelivery } = require('./wait-for-delivery');
 const challengeLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: parseInt(process.env.MPP_CHALLENGE_RATE_LIMIT || '30', 10),
+  skip: hasPaymentCredential,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (_req, res) =>
     res.status(429).json({
       error: 'too_many_requests',
       message: 'MPP challenge rate limit exceeded. Retry in a minute.',
+    }),
+});
+
+// Redeeming a payment has its own allowance, so a buyer who has paid is never refused because of
+// challenges requested from the same IP. Enough for five clients retrying every second.
+const credentialLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 300,
+  skip: (req) => !hasPaymentCredential(req),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  handler: (_req, res) =>
+    res.status(429).json({
+      error: 'too_many_requests',
+      message: 'MPP payment retry rate limit exceeded. Retry in a minute.',
     }),
 });
 
@@ -61,7 +77,7 @@ function buildMppRouter(opts = {}) {
   //
   // GET /v1/cards/visa/:amount returns 402 with the challenge. Phase 2
   // layers verification on top when Authorization: Payment is present.
-  router.get('/cards/visa/:amount', challengeLimiter, async (req, res) => {
+  router.get('/cards/visa/:amount', challengeLimiter, credentialLimiter, async (req, res) => {
     const amountStr = String(req.params.amount || '');
     if (!AMOUNT_RE.test(amountStr)) {
       return res.status(400).json({
@@ -84,7 +100,7 @@ function buildMppRouter(opts = {}) {
     // amount to verify against comes from the stored challenge row,
     // NOT a fresh usdToXlm() call, so price drift between challenge
     // issuance and retry doesn't cause spurious mismatches.
-    if (req.headers.authorization && /^Payment\b/i.test(req.headers.authorization)) {
+    if (hasPaymentCredential(req)) {
       const verdict = await verifyAndCreateMppOrder({
         authHeader: req.headers.authorization,
         resourcePath,
@@ -244,9 +260,11 @@ function buildPaymentReceiptHeader(row) {
   return parts.join(', ');
 }
 
+function hasPaymentCredential(req) {
+  return /^Payment\b/i.test(req.headers.authorization || '');
+}
+
 function clientIpOf(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
   return req.ip || null;
 }
 

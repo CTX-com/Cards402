@@ -24,6 +24,11 @@ const LIMITERS = [
   { name: 'verify', limit: 20, send: () => request.post('/auth/verify').send({}) },
   { name: 'MPP challenge', limit: 5, send: () => request.get('/v1/cards/visa/0') },
   {
+    name: 'MPP payment retry',
+    limit: 300,
+    send: () => request.get('/v1/cards/visa/1').set('Authorization', 'Payment x'),
+  },
+  {
     name: 'auth failure',
     limit: 60,
     send: () => request.get('/v1/usage').set('X-Api-Key', BAD_KEY),
