@@ -73,7 +73,9 @@ const awaitingPayment = json(200, { phase: 'awaiting_payment', payment: PAYMENT 
 
 const approvalNeeded = json(202, { order_id: ORDER_ID, phase: 'awaiting_approval' });
 const ready = event({ phase: 'ready', card: CARD });
+/** Long past, for a tx from an earlier run. */
 const EXPIRES = 1_000;
+const NEW_EXPIRES = Math.floor(Date.now() / 1000) + 90;
 
 /**
  * `order` answers the status check, `stream` the wait, `horizon` the tx lookup; `closedAt` is the
@@ -147,7 +149,7 @@ beforeEach(() => {
         sign() {},
         toEnvelope: () => ({ toXDR: () => '' }),
         hash: () => ({ toString: () => 'tx-new' }),
-        timeBounds: { minTime: '0', maxTime: String(EXPIRES) },
+        timeBounds: { minTime: '0', maxTime: String(NEW_EXPIRES) },
       },
       server: {},
     } as never);
@@ -242,8 +244,9 @@ describe.each(flows)('%s', (_name, purchase) => {
   it('an order awaiting approval says so, and a resume pays it once approved', async () => {
     stubApi({ create: approvalNeeded, order: json(200, { phase: 'awaiting_approval' }) });
     const first = (await failure(purchase())) as ResumableError;
-    const { orderId, txHash, phase } = first;
-    const second = await failure(purchase({ resume: { orderId, txHash, phase } }));
+    const { orderId, txHash, phase, mayBePaid } = first;
+    const resume = { orderId, txHash, phase, mayBePaid };
+    const second = await failure(purchase({ resume }));
     for (const err of [first, second]) {
       expect(err).toBeInstanceOf(ResumableError);
       expect(err).toMatchObject({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false });
@@ -253,7 +256,7 @@ describe.each(flows)('%s', (_name, purchase) => {
     expect(submitSorobanTx).not.toHaveBeenCalled();
 
     stubApi({ order: awaitingPayment, stream: ready });
-    await purchase({ resume: { orderId, txHash, phase } });
+    await purchase({ resume });
     expect(submitSorobanTx).toHaveBeenCalledTimes(1);
   });
 
@@ -261,14 +264,78 @@ describe.each(flows)('%s', (_name, purchase) => {
     const onProgress = vi.fn();
     vi.mocked(submitSorobanTx).mockImplementation(async () => {
       expect(onProgress.mock.calls).toEqual([
-        [{ orderId: ORDER_ID, phase: 'unpaid' }],
-        [{ orderId: ORDER_ID, phase: 'unpaid', txHash: 'tx-new', txExpiresAt: EXPIRES }],
+        [{ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false }],
+        [
+          {
+            orderId: ORDER_ID,
+            phase: 'unpaid',
+            mayBePaid: true,
+            txHash: 'tx-new',
+            txExpiresAt: NEW_EXPIRES,
+          },
+        ],
       ]);
       return 'tx-new';
     });
     stubApi({ order: awaitingPayment, stream: ready });
     await purchase({ onProgress });
     expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+  });
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it.each([
+    ['new', undefined],
+    ['resumed', { orderId: ORDER_ID, mayBePaid: false }],
+  ])('finishes each async save of a %s order before going on', async (_n, resume) => {
+    const log: string[] = [];
+    const { tx, server } = await buildContractPaymentTx({} as never);
+    vi.mocked(buildContractPaymentTx).mockImplementation(async () => {
+      log.push('built');
+      return { tx, server };
+    });
+    vi.mocked(submitSorobanTx).mockImplementation(async () => {
+      log.push('sent');
+      return 'tx-new';
+    });
+    stubApi({ order: awaitingPayment, stream: ready });
+    await purchase({
+      resume,
+      onProgress: async ({ txHash }) => {
+        await sleep(5);
+        log.push(`saved ${txHash}`);
+      },
+    });
+    expect(log).toEqual(['saved undefined', 'built', 'saved tx-new', 'sent']);
+  });
+
+  it('a rejected save stops the payment', async () => {
+    const onProgress = async ({ txHash }: { txHash?: string }) => {
+      if (txHash) throw new Error('disk full');
+    };
+    stubApi({ stream: ready });
+    expect((await failure(purchase({ onProgress }))).message).toContain('disk full');
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+  });
+
+  it('does not send a payment that expired during a slow save', async () => {
+    const { tx, server } = await buildContractPaymentTx({} as never);
+    const timeBounds = { minTime: '0', maxTime: String(Date.now() / 1000 + 0.03) };
+    vi.mocked(buildContractPaymentTx).mockResolvedValue({
+      tx: { ...tx, timeBounds },
+      server,
+    } as never);
+    stubApi({ stream: ready });
+    const err = await failure(purchase({ onProgress: () => sleep(50) }));
+    expect(err.message).toContain('expired before it could be sent');
+    expect(submitSorobanTx).not.toHaveBeenCalled();
+  });
+
+  it('returns the card of a sandbox order without paying', async () => {
+    const order = { order_id: ORDER_ID, status: 'delivered', phase: 'ready', card: CARD };
+    stubApi({ create: json(201, order) });
+    expect(await purchase()).toEqual({ ...CARD, order_id: ORDER_ID });
+    expect(submitSorobanTx).not.toHaveBeenCalled();
   });
 
   it('a payment that failed on-chain is not described as possibly paid', async () => {
@@ -305,10 +372,10 @@ describe.each(flows)('%s', (_name, purchase) => {
     });
 
     it('a bare order id is resumable and warns against paying again', async () => {
-      stubApi({ order: json(429, {}) });
+      stubApi({ order: awaitingPayment, stream: json(401, {}) });
       const err = await failure(purchase({ resume: ORDER_ID }));
       expect(err).toBeInstanceOf(ResumableError);
-      expect(err).toMatchObject({ orderId: ORDER_ID, txHash: undefined });
+      expect(err).toMatchObject({ orderId: ORDER_ID, txHash: undefined, mayBePaid: true });
       expect(err.message).toContain('do not pay again');
     });
 
@@ -341,61 +408,6 @@ describe.each(flows)('%s', (_name, purchase) => {
     });
 
     const bare = { orderId: ORDER_ID };
-    const ledgers = {
-      landed: { horizon: json(200, { successful: true }) },
-      failed: { horizon: json(200, { successful: false }) },
-      'absent and past expiry': { horizon: text(404, '') },
-      'absent, Horizon behind': { horizon: text(404, ''), closedAt: EXPIRES - 1 },
-      unreachable: { horizon: networkDown },
-    };
-    const never: string[] = [];
-    const always = Object.keys(ledgers);
-    const ifNotTaken = ['failed', 'absent and past expiry'];
-    // For each resume shape, the ledger answers with which an order awaiting payment is paid.
-    const shapes: Array<[string, Extra['resume'], string[]]> = [
-      ['order id', ORDER_ID, never],
-      ['{}', bare, never],
-      ['{phase: paid}', { ...bare, phase: 'paid' }, never],
-      ['{txHash}', { ...bare, txHash: 'tx-1' }, never],
-      ['{txHash, phase: paid}', { ...known, phase: 'paid', payment: PAYMENT }, never],
-      ['{phase: unpaid}', { ...bare, phase: 'unpaid' }, always],
-      ['{payment}', { ...bare, payment: PAYMENT }, always],
-      ['{txHash, phase: unpaid}', known, ifNotTaken],
-      ['{txHash, payment}', { ...known, phase: undefined, payment: PAYMENT }, ifNotTaken],
-      ['{txHash, phase: unpaid}, expiry unknown', { ...known, txExpiresAt: undefined }, ['failed']],
-    ];
-    const phases = [
-      'awaiting_payment',
-      'awaiting_approval',
-      'processing',
-      'ready',
-      'failed',
-      'refunded',
-      'rejected',
-      'expired',
-    ];
-    const table = shapes.flatMap(([shape, resume, paid]) =>
-      phases.flatMap((phase) =>
-        Object.entries(ledgers).map(([ledger, answers]) => {
-          const submits = phase === 'awaiting_payment' && paid.includes(ledger) ? 1 : 0;
-          return { shape, resume, phase, ledger, answers, submits };
-        }),
-      ),
-    );
-    it.each(table)(
-      '$shape, order $phase, tx $ledger: submits $submits',
-      async ({ resume, phase, answers, submits }) => {
-        const order = {
-          phase,
-          ...(phase === 'awaiting_payment' && { payment: PAYMENT }),
-          ...(phase === 'ready' && { card: CARD }),
-        };
-        stubApi({ order: json(200, order), stream: ready, ...answers });
-        await purchase({ resume }).catch(() => {});
-        expect(submitSorobanTx).toHaveBeenCalledTimes(submits);
-      },
-    );
-
     it('without an expiry, pays once a retry with the error fields can prove the drop', async () => {
       const noExpiry = { ...known, txExpiresAt: undefined };
       stubApi({ order: awaitingPayment, stream: json(401, {}), horizon: text(404, '') });
@@ -415,17 +427,96 @@ describe.each(flows)('%s', (_name, purchase) => {
     });
 
     it.each([
-      ['{payment}', { ...bare, payment: PAYMENT }],
-      ['{phase: unpaid}', { ...bare, phase: 'unpaid' as const }],
-    ])('%s stays unpaid when the first check fails, then pays', async (_n, resume) => {
-      stubApi({ order: json(429, {}) });
-      const err = (await failure(purchase({ resume }))) as ResumableError;
-      expect(err).toMatchObject({ phase: 'unpaid', txHash: undefined, mayBePaid: false });
-      expect(err.message).toContain('No payment was taken');
+      ['{payment}', { ...bare, payment: PAYMENT }, 1],
+      ['{mayBePaid: false}', { ...bare, phase: 'unpaid' as const, mayBePaid: false }, 1],
+      ['{phase: unpaid}', { ...bare, phase: 'unpaid' as const }, 0],
+      ['order id', ORDER_ID, 0],
+    ])('%s: a failed first check changes nothing', async (_n, resume, submits) => {
+      stubApi({ order: json(429, { error: 'rate_limit_exceeded', message: 'slow down' }) });
+      const err = await failure(purchase({ resume }));
+      expect(err).not.toBeInstanceOf(ResumableError);
+      expect(err).toMatchObject({ code: 'rate_limit_exceeded', message: 'slow down' });
 
       stubApi({ order: awaitingPayment, stream: ready });
-      await purchase({ resume: { orderId: err.orderId, txHash: err.txHash, phase: err.phase } });
-      expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+      await purchase({ resume });
+      expect(submitSorobanTx).toHaveBeenCalledTimes(submits);
+    });
+
+    it.each(interruptions)('{phase: paid} stays resumable after %s', async (_n, r) => {
+      stubApi({ order: r });
+      const err = await failure(purchase({ resume: { ...bare, phase: 'paid' } }));
+      expect(err).toBeInstanceOf(ResumableError);
+      expect(err).toMatchObject({ phase: 'paid', mayBePaid: true });
+    });
+
+    it('never pays an order given its payment but known to be possibly paid', async () => {
+      stubApi({ order: awaitingPayment, stream: ready });
+      await purchase({
+        resume: { ...bare, phase: 'unpaid', mayBePaid: true, payment: PAYMENT },
+      });
+      expect(submitSorobanTx).not.toHaveBeenCalled();
+    });
+
+    const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
+    it.each([
+      ['hours ago', 3 * 3600, false],
+      ['a minute ago', 60, true],
+    ])('a missing tx of unknown expiry, order expired %s', async (_n, seconds, mayBePaid) => {
+      const resume = { ...bare, txHash: 'tx-1', phase: 'unpaid' as const };
+      const order = json(200, { phase: 'expired', updated_at: ago(seconds) });
+      stubApi({ order, horizon: text(404, '') });
+      const err = await failure(purchase({ resume }));
+      expect(err).toBeInstanceOf(OrderFailedError);
+      expect(err).toMatchObject({ mayBePaid, txHash: mayBePaid ? 'tx-1' : undefined });
+      expect(err.message.includes('Do not pay again')).toBe(mayBePaid);
+    });
+
+    it('does not take the age of an order as proof while it awaits payment', async () => {
+      const resume = { ...bare, txHash: 'tx-1', phase: 'unpaid' as const };
+      const old = { phase: 'awaiting_payment', payment: PAYMENT };
+      stubApi({
+        order: json(200, { ...old, created_at: ago(5 * 3600), updated_at: ago(5 * 3600) }),
+        stream: json(401, {}),
+        horizon: text(404, ''),
+      });
+      expect(await failure(purchase({ resume }))).toMatchObject({ mayBePaid: true });
+      expect(submitSorobanTx).not.toHaveBeenCalled();
+    });
+
+    it.each(['processing', 'pending_recovery', 'ready'])(
+      'an order credited as %s may be paid, whatever the caller passed',
+      async (phase) => {
+        let checks = 0;
+        stubApi({
+          order: () => (checks++ ? networkDown() : json(200, { phase })()),
+          stream: json(401, {}),
+        });
+        const resume = { ...bare, phase: 'unpaid' as const, mayBePaid: false, payment: PAYMENT };
+        const err = await failure(purchase({ resume }));
+        expect(err).toMatchObject({ phase: 'paid', mayBePaid: true });
+        expect(err.message).not.toContain('No payment was taken');
+        expect(submitSorobanTx).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['awaiting_payment', false],
+      ['processing', true],
+    ])('asks the ledger again after a failed wait; order then %s', async (then, mayBePaid) => {
+      let waited = false;
+      stubApi({
+        order: () => (waited ? json(200, { phase: then })() : awaitingPayment()),
+        stream: () => {
+          waited = true;
+          return json(401, {})();
+        },
+        horizon: () => (waited ? text(404, '')() : networkDown()),
+      });
+      const err = await failure(purchase({ resume: known }));
+      expect(err).toBeInstanceOf(ResumableError);
+      expect(err).toMatchObject({ txHash: 'tx-1', mayBePaid });
+      expect(err.message.includes('No payment was taken')).toBe(!mayBePaid);
+      expect(submitSorobanTx).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -462,6 +553,121 @@ describe.each(flows)('%s', (_name, purchase) => {
       expect(urls).toContain('https://horizon-testnet.stellar.org/transactions/tx-1');
     });
   });
+});
+
+// The whole life of an order: a first attempt, then a resume with what the caller kept of its error.
+describe('no order is paid twice', () => {
+  const now = () => Date.now() / 1000;
+  const HOUR = 3600;
+  const lost = submitError({ txHash: 'tx-new' });
+  const firsts: Record<string, () => void> = {
+    'never sent': () => vi.mocked(buildContractPaymentTx).mockRejectedValueOnce(new Error('no')),
+    landed: () => vi.mocked(submitSorobanTx).mockResolvedValueOnce('tx-new'),
+    dropped: () =>
+      vi
+        .mocked(submitSorobanTx)
+        .mockRejectedValueOnce(submitError({ txHash: 'tx-new', dropped: true })),
+    'failed on-chain': () =>
+      vi.mocked(submitSorobanTx).mockRejectedValueOnce(submitError({ failedTxHash: 'tx-new' })),
+    'response lost': () => vi.mocked(submitSorobanTx).mockRejectedValueOnce(lost),
+  };
+  const ledgers: Record<string, () => Parameters<typeof stubApi>[0]> = {
+    landed: () => ({ horizon: json(200, { successful: true }) }),
+    failed: () => ({ horizon: json(200, { successful: false }) }),
+    // Past the expiry of the first tx, but not past the assumed one of a tx without it.
+    absent: () => ({ horizon: text(404, ''), closedAt: now() + 200 }),
+    behind: () => ({ horizon: text(404, ''), closedAt: now() - 2 * HOUR }),
+    unreachable: () => ({ horizon: networkDown }),
+  };
+  // Every ledger answer that can follow each first attempt.
+  const histories: Array<[first: string, ledger: string]> = [
+    ['never sent', 'unreachable'],
+    ['landed', 'landed'],
+    ['landed', 'behind'],
+    ['landed', 'unreachable'],
+    ['dropped', 'absent'],
+    ['dropped', 'unreachable'],
+    ['failed on-chain', 'failed'],
+    ['failed on-chain', 'unreachable'],
+    ...Object.keys(ledgers).map((l): [string, string] => ['response lost', l]),
+  ];
+  const kept: Record<string, (e: ResumableError) => Extra['resume']> = {
+    'all new fields': ({ orderId, txHash, phase, txExpiresAt, mayBePaid }) => ({
+      orderId,
+      txHash,
+      phase,
+      txExpiresAt,
+      mayBePaid,
+    }),
+    'orderId + phase': ({ orderId, phase }) => ({ orderId, phase }),
+    'orderId + txHash + phase': ({ orderId, txHash, phase }) => ({ orderId, txHash, phase }),
+    'orderId + txHash': ({ orderId, txHash }) => ({ orderId, txHash }),
+    orderId: ({ orderId }) => ({ orderId }),
+    'bare id': ({ orderId }) => orderId,
+    payment: ({ orderId }) => ({ orderId, payment: PAYMENT }),
+  };
+  const credited = ['processing', 'pending_recovery', 'ready', 'failed', 'refunded'];
+  const phases = ['awaiting_payment', 'rejected', 'expired', ...credited];
+
+  /** The caller explicitly asks to pay, and the server has not seen a payment. */
+  const EXPLICIT_PAYMENT_WHILE_AWAITING_PAYMENT = (fields: string, phase: string) =>
+    fields === 'payment' && phase === 'awaiting_payment';
+
+  /** Whether the first attempt is known, at the time of the resume, to have taken nothing. */
+  const untaken = (first: string, ledger: string) =>
+    ['never sent', 'dropped', 'failed on-chain'].includes(first) ||
+    (first === 'response lost' && ['failed', 'absent'].includes(ledger));
+
+  const pays = (first: string, ledger: string, fields: string, phase: string) => {
+    if (phase !== 'awaiting_payment') return false;
+    if (fields === 'all new fields') return untaken(first, ledger);
+    if (fields === 'orderId + txHash + phase') return first !== 'landed' && ledger === 'failed';
+    return EXPLICIT_PAYMENT_WHILE_AWAITING_PAYMENT(fields, phase);
+  };
+
+  const table = histories.flatMap(([first, ledger]) =>
+    Object.keys(kept).flatMap((fields) =>
+      phases.map((phase) => ({ first, ledger, fields, phase })),
+    ),
+  );
+  it.each(table)(
+    'first $first, kept $fields, order $phase, ledger $ledger',
+    async ({ first, ledger, fields, phase }) => {
+      // Only purchaseCardOWS wraps an unsent failure, and only it waits to retry a dropped one.
+      const buy = flows[first === 'never sent' ? 0 : 1][1];
+      firsts[first]!();
+      stubApi({ order: json(401, {}) });
+      const interrupted = (await failure(buy())) as ResumableError;
+      expect(interrupted).toBeInstanceOf(ResumableError);
+      const sentFirst = vi.mocked(submitSorobanTx).mock.calls.length;
+      expect(sentFirst).toBe(first === 'never sent' ? 0 : 1);
+
+      const order = {
+        phase,
+        updated_at: new Date(Date.now() - HOUR * 1000).toISOString(),
+        ...(phase === 'awaiting_payment' && { payment: PAYMENT }),
+        ...(phase === 'ready' && { card: CARD }),
+      };
+      stubApi({ order: json(200, order), stream: json(401, {}), ...ledgers[ledger]!() });
+      const err = await flows[0][1]({ resume: kept[fields]!(interrupted) }).then(
+        () => undefined,
+        (e: Error) => e,
+      );
+      const again = vi.mocked(submitSorobanTx).mock.calls.length - sentFirst;
+
+      expect(again).toBe(pays(first, ledger, fields, phase) ? 1 : 0);
+      const mayBeTaken = !untaken(first, ledger);
+      if (mayBeTaken && !EXPLICIT_PAYMENT_WHILE_AWAITING_PAYMENT(fields, phase)) {
+        expect(again).toBe(0);
+      }
+      if (mayBeTaken || again || credited.includes(phase)) {
+        expect(err?.message ?? '').not.toMatch(/no (payment|funds) (was|were) taken/i);
+        if (err instanceof ResumableError || phase === 'expired') {
+          expect(err).toMatchObject({ mayBePaid: true });
+        }
+      }
+    },
+  );
 });
 
 it('purchaseCard leaves errors from before the payment was sent alone', async () => {
@@ -523,7 +729,9 @@ describe('CLI saved state', () => {
     expect(await purchaseCommand(buy)).toBe(0);
     expect(built).toMatchObject({ orderId: ORDER_ID, phase: 'unpaid', asset: 'xlm' });
     expect(built).toMatchObject({ txHash: undefined });
-    expect(sent).toMatchObject({ phase: 'unpaid', txHash: 'tx-new', txExpiresAt: EXPIRES });
+    expect(sent).toMatchObject({ phase: 'unpaid', txHash: 'tx-new', txExpiresAt: NEW_EXPIRES });
+    expect(built).toMatchObject({ mayBePaid: false });
+    expect(sent).toMatchObject({ mayBePaid: true });
     expect(saved()).toBeNull();
     expect(fs.readdirSync(tmpDir)).toEqual(['config.json']);
   });
@@ -544,7 +752,7 @@ describe('CLI saved state', () => {
         },
       ],
     } as never);
-    save({ orderId: ORDER_ID, phase: 'unpaid', asset });
+    save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset });
     stubApi({ order: awaitingPayment, stream: ready });
     expect(await purchaseCommand(['--resume', ORDER_ID, ...flags])).toBe(0);
     expect(paidFn()).toEqual([fn]);
@@ -651,12 +859,86 @@ describe('CLI saved state', () => {
     save({ orderId: 'order-paid', phase: 'paid', txHash: 'tx-paid' });
     fs.writeFileSync(
       path.join(tmpDir, 'order-unsent.json'),
-      JSON.stringify({ orderId: 'unsent', phase: 'unpaid', asset: 'xlm' }),
+      JSON.stringify({ orderId: 'unsent', phase: 'unpaid', mayBePaid: false, asset: 'xlm' }),
     );
     stubApi({ stream: ready });
     expect(await purchaseCommand(buy)).toBe(0);
     expect(errors()).toContain('cards402 purchase --resume order-paid');
     expect(errors()).not.toContain('--resume unsent');
+  });
+
+  it('does not warn about an order whose payment failed on-chain, and can resume it', async () => {
+    vi.mocked(submitSorobanTx).mockRejectedValueOnce(submitError({ failedTxHash: 'tx-failed' }));
+    stubApi();
+    expect(await purchaseCommand(buy)).toBe(1);
+    expect(saved()).toMatchObject({ txHash: 'tx-failed', mayBePaid: false });
+    stderr.mock.calls.length = 0;
+    stubApi({ create: json(201, { order_id: 'order-2', payment: PAYMENT }), stream: ready });
+    expect(await purchaseCommand(buy)).toBe(0);
+    expect(errors()).not.toContain('a payment may have been sent');
+
+    stubApi({ order: awaitingPayment, stream: ready });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+    expect(submitSorobanTx).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['with a hash', { orderId: ORDER_ID, phase: 'paid', txHash: 'tx-1' }],
+    ['from an old version, without one', { orderId: ORDER_ID, phase: 'unpaid' }],
+  ])('keeps a lost order %s but stops suggesting --resume', async (_n, state) => {
+    save(state);
+    stubApi({ order: json(200, { phase: 'expired' }) });
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+    expect(errors()).toContain('support@cards402.com');
+    expect(saved()).toMatchObject({ ...state, expired: true });
+
+    stderr.mock.calls.length = 0;
+    stubApi({ create: json(201, { order_id: 'order-2', payment: PAYMENT }), stream: ready });
+    expect(await purchaseCommand(buy)).toBe(0);
+    expect(errors()).not.toContain(`--resume ${ORDER_ID}`);
+    expect(saved()).toMatchObject({ expired: true });
+  });
+
+  describe('credentials of a resumed order', () => {
+    const keys = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([url]) => String(url).startsWith(API))
+        .map(([, init]) => (init?.headers as Record<string, string>)['X-Api-Key']);
+    const fromWallet = (walletName: string) =>
+      save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset: 'xlm', walletName });
+    beforeEach(() => {
+      vi.stubEnv('CARDS402_API_KEY', 'env-key');
+      vi.stubEnv('CARDS402_BASE_URL', API);
+      vi.stubEnv('OWS_WALLET_NAME', 'env-wallet');
+      stubApi({ order: awaitingPayment, stream: ready });
+    });
+
+    it.each([
+      ['env-wallet', 'env-key'],
+      ['w', 'test-key'],
+    ])('an order paid from %s uses %s', async (walletName, key) => {
+      fromWallet(walletName);
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(new Set(keys())).toEqual(new Set([key]));
+    });
+
+    it('stops when neither has the wallet, unless told which to use', async () => {
+      fromWallet('gone');
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(errors()).toContain('created with the wallet "gone"');
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await purchaseCommand(['--resume', ORDER_ID, '--wallet-name', 'gone'])).toBe(0);
+    });
+
+    it('a new purchase still uses the config file, and saves the wallet but no key', async () => {
+      stubApi({ order: json(401, {}) });
+      expect(await purchaseCommand(buy)).toBe(1);
+      expect(new Set(keys())).toEqual(new Set(['test-key']));
+      expect(saved()).toMatchObject({ walletName: 'w' });
+      const file = path.join(tmpDir, `order-${ORDER_ID}.json`);
+      expect(fs.readFileSync(file, 'utf8')).not.toContain('test-key');
+    });
   });
 
   it('buys the card although nothing can be saved', async () => {
@@ -686,7 +968,7 @@ describe('CLI saved state', () => {
   });
 
   it('does not send when another process has just paid the same order', async () => {
-    save({ orderId: ORDER_ID, phase: 'unpaid', asset: 'xlm' });
+    save({ orderId: ORDER_ID, phase: 'unpaid', mayBePaid: false, asset: 'xlm' });
     const { tx, server } = await buildContractPaymentTx({} as never);
     vi.mocked(buildContractPaymentTx).mockImplementation(async () => {
       save({ orderId: ORDER_ID, phase: 'unpaid', asset: 'xlm', txHash: 'tx-other' });

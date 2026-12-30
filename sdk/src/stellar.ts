@@ -19,7 +19,7 @@ import {
   decimalToStroops,
   selectContractCall,
   InsufficientFeeError,
-  signedTx,
+  reportSigned,
   type SignedTx,
 } from './soroban';
 
@@ -99,8 +99,8 @@ export interface PayOpts {
   paymentAsset?: 'usdc' | 'xlm';
   networkPassphrase?: string;
   sorobanRpcUrl?: string;
-  /** Called with each signed payment tx just before it is sent. Throwing stops the send. */
-  onSigned?: (tx: SignedTx) => void;
+  /** Called with each signed payment tx just before it is sent, and awaited. Throwing stops the send. */
+  onSigned?: (tx: SignedTx) => void | Promise<void>;
 }
 
 /**
@@ -142,7 +142,7 @@ export async function payViaContract(opts: PayOpts): Promise<string> {
       fee,
     });
     tx.sign(keypair);
-    opts.onSigned?.(signedTx(tx));
+    await reportSigned(tx, opts.onSigned);
     try {
       return await submitSorobanTx(tx, server, getHorizonUrl(networkPassphrase));
     } catch (err) {
@@ -159,8 +159,8 @@ export async function payViaContract(opts: PayOpts): Promise<string> {
 /**
  * Full purchase flow with a raw keypair: create order → invoke contract →
  * wait for card. Failures after a payment was or may have been sent are thrown
- * as ResumableError; pass its `{ orderId, txHash, phase, txExpiresAt }` as
- * `resume` to pick the order back up. `resume` and `onProgress` work as in
+ * as ResumableError; pass its `{ orderId, txHash, phase, txExpiresAt, mayBePaid }`
+ * as `resume` to pick the order back up. `resume` and `onProgress` work as in
  * purchaseCardOWS.
  */
 export async function purchaseCard(opts: {

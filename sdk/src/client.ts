@@ -67,6 +67,8 @@ export interface OrderResponse {
   /** 'awaiting_approval' when the owner must approve first; `payment` is then absent. */
   phase?: OrderPhase;
   payment: PaymentInstructions;
+  /** Set when a sandbox key created the order, which is then 'ready' without a payment. */
+  card?: CardDetails;
   poll_url: string;
   budget: Budget;
 }
@@ -421,7 +423,7 @@ export class Cards402Client {
             throw new OrderFailedError(orderId, payload.error ?? payload.phase, payload.refund);
           }
           if (payload.phase === 'expired') {
-            throw new OrderFailedError(orderId, EXPIRED_REASON);
+            throw new OrderFailedError(orderId, EXPIRED_REASON, undefined, undefined, true);
           }
         }
       }
@@ -449,7 +451,7 @@ export class Cards402Client {
       }
 
       if (order.phase === 'expired') {
-        throw new OrderFailedError(orderId, EXPIRED_REASON);
+        throw new OrderFailedError(orderId, EXPIRED_REASON, undefined, undefined, true);
       }
 
       await new Promise((r) => setTimeout(r, intervalMs));

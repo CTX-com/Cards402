@@ -168,11 +168,24 @@ export interface SignedTx {
   txExpiresAt?: number;
 }
 
-export function signedTx(tx: Transaction): SignedTx {
+function signedTx(tx: Transaction): SignedTx {
   return {
     txHash: tx.hash().toString('hex'),
     txExpiresAt: Number(tx.timeBounds?.maxTime) || undefined,
   };
+}
+
+/** Let the caller save a signed tx, then refuse to send it if it expired in the meantime. */
+export async function reportSigned(
+  tx: Transaction,
+  onSigned?: (tx: SignedTx) => void | Promise<void>,
+): Promise<void> {
+  if (!onSigned) return;
+  const signed = signedTx(tx);
+  await onSigned(signed);
+  if (signed.txExpiresAt && Date.now() / 1000 >= signed.txExpiresAt) {
+    throw new Error('the payment expired before it could be sent, so it was not sent');
+  }
 }
 
 /** Longest any SDK version's payment tx stays valid (180s), plus room for clock skew. */

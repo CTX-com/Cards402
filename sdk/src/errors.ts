@@ -107,11 +107,11 @@ export class AuthError extends Cards402Error {
 }
 
 /** The client's reason for an order whose payment window closed. */
-export const EXPIRED_REASON = 'Payment window expired — no funds were taken';
+export const EXPIRED_REASON = 'the payment window expired before a payment was credited';
 
 /**
- * Order failed during fulfillment. A refund may be in progress. `txHash` is set when the order
- * expired although a payment was or may have been taken.
+ * Order failed during fulfillment. A refund may be in progress. `mayBePaid` is true when the order
+ * expired although a payment was or may have been taken; `txHash` is that payment, if known.
  */
 export class OrderFailedError extends Cards402Error {
   constructor(
@@ -119,12 +119,15 @@ export class OrderFailedError extends Cards402Error {
     reason: string,
     public readonly refund?: { stellar_txid: string },
     public readonly txHash?: string,
+    public readonly mayBePaid = !!txHash,
   ) {
     const refundNote = refund
       ? ` Your payment is being refunded (txid: ${refund.stellar_txid}).`
       : txHash
         ? ` A payment was or may have been taken (tx: ${txHash}). Do not pay again; contact support@cards402.com with the order id and this hash.`
-        : ' A refund will be processed if payment was received.';
+        : mayBePaid
+          ? ' If a payment was sent for it, do not buy again; contact support@cards402.com with the order id.'
+          : ' A refund will be processed if payment was received.';
     super(`Order ${orderId} failed: ${reason}.${refundNote}`, 'order_failed', 200, {
       orderId,
       reason,
@@ -139,16 +142,16 @@ export class OrderFailedError extends Cards402Error {
 /**
  * Thrown by purchaseCardOWS and purchaseCard when the order exists but the
  * flow couldn't finish and the outcome isn't final. Pass `{ orderId, txHash,
- * phase, txExpiresAt }` back as `resume` (or run `cards402 purchase --resume
- * <order-id>`) instead of buying again. `cause` is the underlying error.
+ * phase, txExpiresAt, mayBePaid }` back as `resume` (or run `cards402 purchase
+ * --resume <order-id>`) instead of buying again. `cause` is the underlying error.
  *
  * `phase: 'paid'` means the payment was confirmed, or a resume was given no
- * phase; resuming only waits. `phase: 'unpaid'` means it was not confirmed:
- * without `txHash` nothing was sent and resuming pays; with it, resuming pays
- * only once the ledger shows that tx took no payment and no longer can.
+ * phase; resuming only waits. With `phase: 'unpaid'` resuming pays if
+ * `mayBePaid` is false, or once the ledger shows that `txHash` took no payment
+ * and no longer can.
  */
 export class ResumableError extends Cards402Error {
-  /** False when it is certain that no payment was taken. */
+  /** False only when it is known that no payment was taken. */
   public readonly mayBePaid: boolean;
   /** Unix seconds after which `txHash` can no longer land. */
   public readonly txExpiresAt?: number;
@@ -159,9 +162,8 @@ export class ResumableError extends Cards402Error {
     public readonly phase: 'unpaid' | 'paid',
     public readonly txHash?: string,
     public readonly cause?: unknown,
-    { txExpiresAt, notTaken = false }: { txExpiresAt?: number; notTaken?: boolean } = {},
+    { txExpiresAt, mayBePaid = true }: { txExpiresAt?: number; mayBePaid?: boolean } = {},
   ) {
-    const mayBePaid = !notTaken && (phase === 'paid' || !!txHash);
     const hashNote = txHash ? ` (tx: ${txHash})` : '';
     super(
       `Purchase could not finish for order ${orderId}: ${reason}${hashNote}. ` +
@@ -169,10 +171,10 @@ export class ResumableError extends Cards402Error {
           ? 'A payment was or may have been sent, so do not pay again or buy another card. '
           : 'No payment was taken. ') +
         `Resume with: cards402 purchase --resume ${orderId}\n` +
-        '(from code, pass the orderId, txHash, phase and txExpiresAt of this error as `resume`)',
+        '(from code, pass the orderId, txHash, phase, txExpiresAt and mayBePaid of this error as `resume`)',
       'resumable',
       0,
-      { orderId, reason, phase, txHash, txExpiresAt },
+      { orderId, reason, phase, txHash, txExpiresAt, mayBePaid },
     );
     this.mayBePaid = mayBePaid;
     this.txExpiresAt = txExpiresAt;

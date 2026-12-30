@@ -40,7 +40,7 @@ import {
   getHorizonUrl,
   InsufficientFeeError,
   lookUpTx,
-  signedTx,
+  reportSigned,
   MAX_TX_LIFETIME_S,
   type SignedTx,
 } from './soroban';
@@ -339,8 +339,8 @@ export interface PayViaContractOwsOpts {
   vaultPath?: string;
   networkPassphrase?: string;
   sorobanRpcUrl?: string;
-  /** Called with each signed payment tx just before it is sent. Throwing stops the send. */
-  onSigned?: (tx: SignedTx) => void;
+  /** Called with each signed payment tx just before it is sent, and awaited. Throwing stops the send. */
+  onSigned?: (tx: SignedTx) => void | Promise<void>;
 }
 
 /**
@@ -456,7 +456,7 @@ export async function payViaContractOWS(
       thisSeq = tx.sequence;
 
       signTx(tx, walletName, publicKey, passphrase, vaultPath);
-      opts.onSigned?.(signedTx(tx));
+      await reportSigned(tx, opts.onSigned);
 
       return await submitTx(tx, server, getHorizonUrl(networkPassphrase));
     } catch (err) {
@@ -518,6 +518,8 @@ function errorMessage(err: unknown): string {
 export interface PurchaseProgress extends Partial<SignedTx> {
   orderId: string;
   phase: 'unpaid';
+  /** False until a payment is about to be sent. Save it with the rest. */
+  mayBePaid: boolean;
 }
 
 export interface PurchaseCardOwsOpts {
@@ -532,13 +534,12 @@ export interface PurchaseCardOwsOpts {
   /**
    * Resume an existing order instead of creating a new one:
    *
-   *   - bare string, or no `phase` — a payment may have been sent, so only
-   *     wait for the card. `{ orderId, payment }` counts as 'unpaid'.
-   *   - `phase: 'paid'` — only wait.
-   *   - `phase: 'unpaid'` — pay if the order still awaits payment and there is
-   *     no `txHash`, or the ledger proves that tx took no payment. Without
-   *     `txExpiresAt` that proof takes until the tx's longest possible
-   *     lifetime has passed; the ResumableError then carries it.
+   *   - bare string, `{ orderId }`, or `phase: 'paid'` — only wait for the card.
+   *   - otherwise pay, if the order still awaits payment and nothing was taken
+   *     for it: `mayBePaid` is false, or the ledger proves that `txHash` took no
+   *     payment, or `payment` is given without a `txHash`. Without `txExpiresAt`
+   *     a missing tx proves nothing yet; the ResumableError then carries it.
+   *   - `phase: 'unpaid'` on its own is not proof, so it only waits.
    */
   resume?:
     | string
@@ -548,13 +549,15 @@ export interface PurchaseCardOwsOpts {
         txHash?: string;
         phase?: 'unpaid' | 'paid';
         txExpiresAt?: number;
+        mayBePaid?: boolean;
       };
   /**
    * Called with what `resume` needs: when the order exists or is about to be
    * paid, and again with the tx hash just before each send. Persist it to
-   * survive a crash. Throwing stops the purchase before anything is sent.
+   * survive a crash. It is awaited; throwing stops the purchase before anything
+   * is sent.
    */
-  onProgress?: (progress: PurchaseProgress) => void;
+  onProgress?: (progress: PurchaseProgress) => void | Promise<void>;
   /** Tune the card-ready poll. Default: { timeoutMs: 300_000, intervalMs: 3_000 }. */
   waitForCardOpts?: { timeoutMs?: number; intervalMs?: number };
 }
@@ -623,6 +626,8 @@ export async function purchaseCardOWS(
   });
 }
 
+const UNCREDITED = ['awaiting_approval', 'awaiting_payment', 'rejected', 'expired'];
+
 const AWAITING_APPROVAL =
   'it is awaiting approval by the account owner and nothing was sent; resume once it is approved';
 
@@ -636,7 +641,7 @@ export async function completePurchase(
     PurchaseCardOwsOpts,
     'amountUsdc' | 'networkPassphrase' | 'resume' | 'onProgress' | 'waitForCardOpts'
   >,
-  pay: (payment: PaymentInstructions, onSigned: (tx: SignedTx) => void) => Promise<string>,
+  pay: (payment: PaymentInstructions, onSigned: (tx: SignedTx) => Promise<void>) => Promise<string>,
   { wrapUnsent = true }: { wrapUnsent?: boolean } = {},
 ): Promise<CardDetails & { order_id: string }> {
   const resume: Exclude<PurchaseCardOwsOpts['resume'], string> =
@@ -650,56 +655,81 @@ export async function completePurchase(
   let txHash: string | undefined;
   let txExpiresAt: number | undefined;
   let phase: 'unpaid' | 'paid' = 'unpaid';
-  let shouldPay = true;
+  // False only when it is known that no payment was taken.
+  let mayBePaid = false;
+  // Known to be paid, as opposed to a resume without a phase, where that is only assumed.
+  let confirmed = false;
 
-  const resumable = (reason: string, cause?: unknown, notTaken?: boolean) =>
-    new ResumableError(orderId, reason, phase, txHash, cause, { txExpiresAt, notTaken });
-  const checkTx = (hash: string) =>
-    checkSorobanTxLanded(hash, {
-      networkPassphrase: opts.networkPassphrase,
+  const resumable = (reason: string, cause?: unknown) =>
+    new ResumableError(orderId, reason, phase, txHash, cause, { txExpiresAt, mayBePaid });
+  const settle = (paid: boolean) => {
+    phase = paid ? 'paid' : 'unpaid';
+    mayBePaid = confirmed = paid;
+  };
+  const askLedger = async () => {
+    if (!txHash || confirmed) return;
+    const { networkPassphrase } = opts;
+    const outcome = await checkSorobanTxLanded(txHash, {
+      networkPassphrase,
       expiresAt: txExpiresAt,
     });
+    if (outcome !== 'pending') settle(outcome === 'landed');
+  };
   // The backend's "no funds were taken" only means that it credited none.
-  const expired = async () =>
-    txHash && (phase === 'paid' || (await checkTx(txHash)) !== 'dropped')
-      ? new OrderFailedError(orderId, 'expired before a payment was credited', undefined, txHash)
+  const expired = async () => {
+    await askLedger();
+    return mayBePaid
+      ? new OrderFailedError(orderId, EXPIRED_REASON, undefined, txHash, true)
       : new OrderFailedError(orderId, 'expired');
+  };
 
   if (resume) {
     ({ orderId, payment, txHash, txExpiresAt } = resume);
-    // Without a phase or payment instructions, assume a payment was made.
-    phase = resume.phase ?? (payment ? 'unpaid' : 'paid');
+    // Without a phase or a sign that nothing was taken, assume a payment was made.
+    phase = resume.phase ?? (payment || resume.mayBePaid === false ? 'unpaid' : 'paid');
+    confirmed = resume.phase === 'paid';
+    mayBePaid = phase === 'paid' || resume.mayBePaid !== false;
     // It was signed before now, so this is late enough to be safe.
     if (txHash) txExpiresAt ??= Math.floor(Date.now() / 1000) + MAX_TX_LIFETIME_S;
 
     const status = await client.getOrder(orderId).catch((err: unknown) => {
-      const { code, status: httpStatus } = err as Partial<Cards402Error>;
-      if (code === 'invalid_order_id' || (httpStatus === 404 && !txHash)) throw err;
+      const { code } = err as Partial<Cards402Error>;
+      if (code === 'invalid_order_id' || !(txHash || confirmed)) throw err;
       throw resumable(errorMessage(err), err);
     });
     if (status.phase === 'ready' && status.card) {
       return { ...status.card, order_id: orderId };
     }
-    if (status.phase === 'expired') throw await expired();
+    if (status.phase === 'expired') {
+      // Nothing is signed for an order that has stopped awaiting payment.
+      const lastLanding = Date.parse(status.updated_at) / 1000 + MAX_TX_LIFETIME_S;
+      if (txExpiresAt && lastLanding < txExpiresAt) txExpiresAt = lastLanding;
+      throw await expired();
+    }
     if (status.phase === 'failed' || status.phase === 'refunded' || status.phase === 'rejected') {
       throw new OrderFailedError(orderId, status.error ?? status.phase, status.refund);
     }
     if (status.phase === 'awaiting_approval') {
-      if (!txHash) phase = 'unpaid';
+      if (!txHash) settle(false);
       throw resumable(AWAITING_APPROVAL);
     }
-    payment ??= status.payment;
-    shouldPay =
-      status.phase === 'awaiting_payment' &&
-      phase === 'unpaid' &&
-      !!payment &&
-      (!txHash || (await checkTx(txHash)) === 'dropped');
-    if (shouldPay) opts.onProgress?.({ orderId, phase: 'unpaid', txHash, txExpiresAt });
+    // Any other phase means that the payment was credited.
+    if (status.phase !== 'awaiting_payment') settle(true);
+    else if (phase === 'unpaid') {
+      await askLedger();
+      // Giving the payment instructions and no more asks for them to be paid.
+      if (payment && !txHash) mayBePaid = resume.mayBePaid ?? false;
+      payment ??= status.payment;
+    }
+    if (!mayBePaid && payment) {
+      await opts.onProgress?.({ orderId, phase: 'unpaid', txHash, txExpiresAt, mayBePaid });
+    }
   } else {
     const order = await client.createOrder({ amount_usdc: opts.amountUsdc });
     orderId = order.order_id;
+    if (order.phase === 'ready' && order.card) return { ...order.card, order_id: orderId };
     payment = order.payment;
-    opts.onProgress?.({ orderId, phase: 'unpaid' });
+    await opts.onProgress?.({ orderId, phase: 'unpaid', mayBePaid });
     if (!payment) {
       throw resumable(
         order.phase === 'awaiting_approval'
@@ -709,21 +739,22 @@ export async function completePurchase(
     }
   }
 
-  if (shouldPay && payment) {
+  if (!mayBePaid && payment) {
     try {
-      txHash = await pay(payment, (tx) => {
+      txHash = await pay(payment, async (tx) => {
+        await opts.onProgress?.({ orderId, phase: 'unpaid', ...tx, mayBePaid: true });
         txExpiresAt = tx.txExpiresAt;
-        opts.onProgress?.({ orderId, phase: 'unpaid', ...tx });
       });
-      phase = 'paid';
+      settle(true);
     } catch (err) {
       if (err instanceof ResumableError) throw err;
       const { txHash: sentHash, failedTxHash, dropped } = err as SubmitError;
       txHash = sentHash ?? failedTxHash ?? txHash;
-      if (!sentHash || dropped) {
+      mayBePaid = !!sentHash && !dropped;
+      if (!mayBePaid) {
         // Never sent, failed on-chain or dropped: nothing was taken and nothing can still land.
         if (!txHash && !wrapUnsent) throw err;
-        throw resumable(errorMessage(err), err, true);
+        throw resumable(errorMessage(err), err);
       }
       // The payment may still land, so wait for the backend to credit it.
     }
@@ -738,6 +769,12 @@ export async function completePurchase(
       if (reason === EXPIRED_REASON) throw await expired();
       // The client also uses this error for a 404 on the stream, which settles nothing.
       if (reason !== 'order_not_found') throw err;
+    }
+    await askLedger();
+    if (!mayBePaid) {
+      // Another process may have paid the order during the wait.
+      const status = await client.getOrder(orderId).catch(() => undefined);
+      if (status && !UNCREDITED.includes(status.phase)) settle(true);
     }
     throw resumable(errorMessage(err), err);
   }

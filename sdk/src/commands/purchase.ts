@@ -19,11 +19,13 @@ import * as crypto from 'crypto';
 
 import { loadCards402Config, resolveCredentials, type Cards402Config } from '../config';
 import {
+  checkSorobanTxLanded,
   purchaseCardOWS,
   getOWSBalance,
   type PurchaseCardOwsOpts,
   type PurchaseProgress,
 } from '../ows';
+import type { OrderPhase } from '../client';
 import { ResumableError, OrderFailedError } from '../errors';
 import { MAX_TX_LIFETIME_S } from '../soroban';
 
@@ -124,20 +126,25 @@ function orderFile(orderId: string): string {
 }
 
 /**
- * What `--resume` needs to finish an order. `orderId`, `phase`, `txHash` and
- * `txExpiresAt` are as in PurchaseProgress.
+ * What `--resume` needs to finish an order. `orderId`, `phase`, `txHash`,
+ * `txExpiresAt` and `mayBePaid` are as in PurchaseProgress; older versions did
+ * not save `mayBePaid`, and only `false` says that nothing was taken.
  *
- * - `asset`:   what the order is paid with; null if unknown. Missing in files
- *              from older versions, whose 'unpaid' without a hash can follow
- *              a send whose response was lost.
- * - `savedAt`: ISO-8601 of the save.
+ * - `asset`:      what the order is paid with; null if unknown.
+ * - `walletName`: the wallet it is paid from.
+ * - `expired`:    the order expired although a payment may have been taken. Kept
+ *                 as evidence; resuming can only fail.
+ * - `savedAt`:    ISO-8601 of the save.
  */
 export interface LastOrderState {
   orderId: string;
   txHash?: string;
   txExpiresAt?: number;
   phase?: 'unpaid' | 'paid';
+  mayBePaid?: boolean;
   asset?: 'usdc' | 'xlm' | null;
+  walletName?: string;
+  expired?: boolean;
   savedAt?: string;
 }
 
@@ -205,6 +212,9 @@ function readOrder(file: string): LastOrderState | null {
         txHash: typeof parsed.txHash === 'string' ? parsed.txHash : undefined,
         txExpiresAt: typeof parsed.txExpiresAt === 'number' ? parsed.txExpiresAt : undefined,
         phase: parsed.phase === 'paid' || parsed.phase === 'unpaid' ? parsed.phase : undefined,
+        mayBePaid: typeof parsed.mayBePaid === 'boolean' ? parsed.mayBePaid : undefined,
+        walletName: typeof parsed.walletName === 'string' ? parsed.walletName : undefined,
+        expired: parsed.expired === true || undefined,
         asset: asset === 'usdc' || asset === 'xlm' || asset === null ? asset : undefined,
         savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : undefined,
       };
@@ -240,6 +250,50 @@ function savedOrders(): LastOrderState[] {
   return [...new Map(orders.flatMap((o) => (o ? [[o.orderId, o]] : []))).values()];
 }
 
+/** Saved orders that may be paid and can still be finished. */
+export function openPayments(): LastOrderState[] {
+  return savedOrders().filter((o) => o.mayBePaid !== false && !o.expired);
+}
+
+// An older record has no expiry, but was saved after its tx was signed.
+function txExpiry({ txExpiresAt, savedAt }: LastOrderState): number | undefined {
+  return (
+    txExpiresAt ?? (Math.floor(Date.parse(savedAt ?? '') / 1000) + MAX_TX_LIFETIME_S || undefined)
+  );
+}
+
+/**
+ * Bring a saved record up to date with the order's status: clear it once it has no more use, or
+ * return it with what the status and the ledger say about its payment.
+ */
+export async function reviewSavedOrder(
+  orderId: string,
+  phase: OrderPhase,
+): Promise<LastOrderState | null> {
+  const saved = loadSavedOrder(orderId);
+  if (!saved) return null;
+  const { txHash } = saved;
+  if (phase === 'awaiting_approval' && !txHash) return { ...saved, mayBePaid: false };
+  if (phase === 'awaiting_payment' || phase === 'expired') {
+    const lookUp = txHash && saved.phase !== 'paid' && saved.mayBePaid !== false;
+    if (
+      lookUp &&
+      (await checkSorobanTxLanded(txHash, { expiresAt: txExpiry(saved) })) === 'dropped'
+    )
+      saved.mayBePaid = false;
+    if (phase === 'awaiting_payment') return saved;
+    if (saved.mayBePaid !== false) {
+      const kept = { ...saved, expired: true };
+      saveOrder(kept);
+      return kept;
+    }
+  } else if (phase !== 'failed' && phase !== 'refunded' && phase !== 'rejected') {
+    return saved;
+  }
+  clearOrder(orderId);
+  return null;
+}
+
 export function clearOrder(orderId: string): void {
   const files = [orderFile(orderId)];
   if (loadLastOrder()?.orderId === orderId) files.push(lastOrderFile());
@@ -255,15 +309,22 @@ export function clearOrder(orderId: string): void {
 /**
  * purchaseCardOWS, keeping the order on disk until its outcome is final so
  * that `purchase --resume` can finish it. Shared by the CLI and the MCP tool.
+ * The order is also kept once `signal` aborts, as nobody receives the outcome.
  */
 export async function purchaseAndSave(
   opts: PurchaseCardOwsOpts,
   asset: 'usdc' | 'xlm' | null,
+  signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<typeof purchaseCardOWS>>> {
   let knownHash = typeof opts.resume === 'object' ? opts.resume.txHash : undefined;
-  const save = ({ orderId, phase, txHash, txExpiresAt }: PurchaseProgress | ResumableError) => {
-    saveOrder({ orderId, phase, txHash, txExpiresAt, asset });
+  const save = (from: PurchaseProgress | ResumableError) => {
+    const { orderId, phase, txHash, txExpiresAt, mayBePaid } = from;
+    const { walletName } = opts;
+    saveOrder({ orderId, phase, txHash, txExpiresAt, mayBePaid, asset, walletName });
     knownHash = txHash;
+  };
+  const clear = (orderId: string) => {
+    if (!signal?.aborted) clearOrder(orderId);
   };
   /** The saved record, if another process has sent a payment since. */
   const otherPayment = (orderId: string) => {
@@ -279,7 +340,9 @@ export async function purchaseAndSave(
         const other = otherPayment(orderId);
         if (other) {
           const reason = 'another process is already paying it';
-          throw new ResumableError(orderId, reason, 'unpaid', other.txHash, undefined, other);
+          throw new ResumableError(orderId, reason, 'unpaid', other.txHash, undefined, {
+            txExpiresAt: other.txExpiresAt,
+          });
         }
         if (!asset) {
           throw new ResumableError(
@@ -288,7 +351,7 @@ export async function purchaseAndSave(
             'unpaid',
             txHash,
             undefined,
-            { txExpiresAt, notTaken: true },
+            { txExpiresAt, mayBePaid: false },
           );
         }
         save(progress);
@@ -299,21 +362,29 @@ export async function purchaseAndSave(
         }
       },
     });
-    clearOrder(card.order_id);
+    clear(card.order_id);
     return card;
   } catch (err) {
-    if (err instanceof OrderFailedError && !err.txHash) clearOrder(err.orderId);
+    if (err instanceof OrderFailedError) {
+      const saved = loadSavedOrder(err.orderId);
+      if (!err.mayBePaid) clear(err.orderId);
+      else if (saved) saveOrder({ ...saved, expired: true });
+    }
     // A bare id that only waited taught us nothing worth saving.
-    const learned = typeof opts.resume !== 'string' || (err as ResumableError).phase === 'unpaid';
+    const learned = typeof opts.resume !== 'string' || !(err as ResumableError).mayBePaid;
     if (err instanceof ResumableError && learned && !otherPayment(err.orderId)) save(err);
     throw err;
   }
 }
 
-/** The MCP server's environment variables, for a machine without a config file. */
+/** The MCP server's environment variables. */
 function configFromEnv(): (Omit<Partial<Cards402Config>, 'api_key'> & { api_key: string }) | null {
-  const { apiKey, baseUrl } = resolveCredentials();
+  const apiKey = process.env.CARDS402_API_KEY;
   if (!apiKey) return null;
+  const { baseUrl } = resolveCredentials({
+    apiKey,
+    baseUrl: process.env.CARDS402_BASE_URL || 'https://api.cards402.com/v1',
+  });
   return {
     api_key: apiKey,
     api_url: baseUrl,
@@ -394,7 +465,22 @@ export async function purchaseCommand(argv: string[]): Promise<number> {
     }
   }
 
-  const config = loadCards402Config() ?? configFromEnv();
+  const saved = args.resume ? loadSavedOrder(args.resume) : null;
+  const wallet = saved?.walletName;
+  const fits = <T extends { wallet_name?: string }>(c: T | null) =>
+    c && (!wallet || c.wallet_name === wallet) ? c : null;
+  const config =
+    fits(loadCards402Config()) ??
+    fits(configFromEnv()) ??
+    (args.walletName ? (loadCards402Config() ?? configFromEnv()) : null);
+  if (!config && wallet) {
+    process.stderr.write(
+      `error: order ${args.resume} was created with the wallet "${wallet}", but neither ~/.cards402/config.json\n` +
+        'nor OWS_WALLET_NAME with CARDS402_API_KEY uses it. Set those to the ones the order was created\n' +
+        'with, or pass --wallet-name if the api key is the right one.\n',
+    );
+    return 1;
+  }
   if (!config) {
     process.stderr.write(
       `error: no cards402 config found at ~/.cards402/config.json
@@ -444,7 +530,6 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
   //   - on resume, the asset saved with the order, or null if unknown
   //   - otherwise: pick USDC if the wallet has enough USDC to cover the
   //     order, else pick XLM
-  const saved = args.resume ? loadSavedOrder(args.resume) : null;
   let paymentAsset: 'xlm' | 'usdc' | null;
   if (args.asset) {
     paymentAsset = args.asset;
@@ -483,32 +568,22 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
 
   let resume: PurchaseCardOwsOpts['resume'];
   if (args.resume) {
-    // Without a hash, only a record that has an asset (see LastOrderState) proves nothing was sent.
-    resume =
-      saved && (saved.txHash || saved.asset !== undefined)
-        ? {
-            orderId: saved.orderId,
-            txHash: saved.txHash,
-            phase: saved.phase,
-            // An older record was saved after its tx was signed.
-            txExpiresAt:
-              saved.txExpiresAt ??
-              (Math.floor(Date.parse(saved.savedAt ?? '') / 1000) + MAX_TX_LIFETIME_S || undefined),
-          }
-        : args.resume;
+    resume = args.resume;
+    if (saved) {
+      const { orderId, txHash, phase, mayBePaid } = saved;
+      resume = { orderId, txHash, phase, mayBePaid, txExpiresAt: txExpiry(saved) };
+    }
     process.stdout.write(
       `→ Resuming order ${args.resume}` +
         (saved?.txHash ? ` (prior tx: ${saved.txHash.slice(0, 8)}…)` : '') +
         `…\n`,
     );
   } else {
-    for (const { orderId, phase, txHash, asset } of savedOrders()) {
-      if (phase === 'paid' || txHash || asset === undefined) {
-        process.stderr.write(
-          `⚠ Order ${orderId} is unfinished and a payment may have been sent for it. To finish it, run:\n` +
-            `  cards402 purchase --resume ${orderId}\n`,
-        );
-      }
+    for (const { orderId } of openPayments()) {
+      process.stderr.write(
+        `⚠ Order ${orderId} is unfinished and a payment may have been sent for it. To finish it, run:\n` +
+          `  cards402 purchase --resume ${orderId}\n`,
+      );
     }
     process.stdout.write(`→ Purchasing $${args.amount} card via ${paymentAsset?.toUpperCase()}…\n`);
   }
