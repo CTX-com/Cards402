@@ -924,6 +924,25 @@ describe('CLI saved state', () => {
       expect(new Set(keys())).toEqual(new Set([key]));
     });
 
+    it('prefers the environment when both have the wallet, and the file for what it lacks', async () => {
+      const file = {
+        api_key: 'test-key',
+        api_url: API,
+        wallet_name: 'w',
+        passphrase_env: 'W_PASS',
+      };
+      saveCards402Config({ ...file, created_at: new Date().toISOString() });
+      vi.stubEnv('OWS_WALLET_NAME', 'w');
+      vi.stubEnv('CARDS402_BASE_URL', '');
+      fromWallet('w');
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(2);
+      expect(errors()).toContain('W_PASS');
+
+      vi.stubEnv('W_PASS', 'secret');
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(new Set(keys())).toEqual(new Set(['env-key']));
+    });
+
     it('stops when neither has the wallet, unless told which to use', async () => {
       fromWallet('gone');
       expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);

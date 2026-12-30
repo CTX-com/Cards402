@@ -387,20 +387,24 @@ export async function purchaseAndSave(
   }
 }
 
-/** The MCP server's environment variables. */
-function configFromEnv(): (Omit<Partial<Cards402Config>, 'api_key'> & { api_key: string }) | null {
+/** The MCP server's environment variables, with `file` for the ones that are not set. */
+function configFromEnv(
+  file?: Cards402Config | null,
+): (Omit<Partial<Cards402Config>, 'api_key'> & { api_key: string }) | null {
   const apiKey = process.env.CARDS402_API_KEY;
   if (!apiKey) return null;
   const { baseUrl } = resolveCredentials({
     apiKey,
-    baseUrl: process.env.CARDS402_BASE_URL || 'https://api.cards402.com/v1',
+    baseUrl: process.env.CARDS402_BASE_URL || file?.api_url || 'https://api.cards402.com/v1',
   });
   return {
     api_key: apiKey,
     api_url: baseUrl,
     wallet_name: process.env.OWS_WALLET_NAME,
-    vault_path: process.env.OWS_VAULT_PATH,
-    passphrase_env: process.env.OWS_WALLET_PASSPHRASE ? 'OWS_WALLET_PASSPHRASE' : undefined,
+    vault_path: process.env.OWS_VAULT_PATH ?? file?.vault_path,
+    passphrase_env: process.env.OWS_WALLET_PASSPHRASE
+      ? 'OWS_WALLET_PASSPHRASE'
+      : file?.passphrase_env,
   };
 }
 
@@ -479,7 +483,11 @@ export async function purchaseCommand(argv: string[]): Promise<number> {
   const wallet = saved?.walletName;
   const fits = <T extends { wallet_name?: string }>(c: T | null) =>
     c && (!wallet || c.wallet_name === wallet) ? c : null;
+  // The environment wins when both name the saved wallet, as in resolveCredentials.
   const config =
+    (wallet && wallet === process.env.OWS_WALLET_NAME
+      ? configFromEnv(fits(loadCards402Config()))
+      : null) ??
     fits(loadCards402Config()) ??
     fits(configFromEnv()) ??
     (args.walletName ? (loadCards402Config() ?? configFromEnv()) : null);
