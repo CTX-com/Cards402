@@ -1291,7 +1291,8 @@ try {
   } else if (err instanceof WaitTimeoutError) {
     // err.orderId — order may still complete; poll again later
   } else if (err instanceof ResumableError) {
-    // err.orderId — resume with cards402 purchase --resume <id>
+    // from purchaseCardOWS: do not buy again; pass orderId, txHash, phase and
+    // txExpiresAt back as resume, or run cards402 purchase --resume <id>
   } else if (err instanceof AuthError) {
     // key is missing or revoked
   } else {
@@ -1305,9 +1306,12 @@ try {
             All typed errors extend <Code>Cards402Error</Code>, which carries <Code>code</Code>,{' '}
             <Code>status</Code>, and <Code>raw</Code> (the original JSON body) for cases the SDK
             doesn&apos;t have a dedicated subclass for. <Code>ResumableError</Code> is the one you
-            actually need for production — it wraps every non-terminal failure of{' '}
-            <Code>purchaseCardOWS()</Code> and hands you an
-            <Code>orderId</Code> you can pass to <Code>--resume</Code>.
+            actually need for production: <Code>purchaseCardOWS()</Code> throws it for every
+            non-terminal failure once the order exists, with the original error (such as{' '}
+            <Code>WaitTimeoutError</Code> or <Code>AuthError</Code>) in <Code>cause</Code>. Resuming
+            pays only if no payment was taken, and otherwise waits. If an{' '}
+            <Code>OrderFailedError</Code> has a <Code>txHash</Code>, a payment may have been taken
+            for an expired order: do not pay again, contact support@cards402.com.
           </Para>
         </Section>
 

@@ -135,18 +135,28 @@ try {
 
 ### Picking up an interrupted purchase
 
-Once a payment was or may have been sent, `purchaseCardOWS` and `purchaseCard` throw a `ResumableError` for anything that isn't a final outcome: rate limits, 5xx, a rejected key, network errors, timeouts. **Do not buy again.** Save its fields and pass them back:
+When the order exists but the purchase could not finish, `purchaseCardOWS` throws a `ResumableError`: rate limits, 5xx, a rejected key, network errors, timeouts, an order that needs the owner's approval. `purchaseCard` does the same, except that an error from before anything was sent is thrown as it is. **Do not buy again.** Save the fields and pass them back:
 
 ```typescript
-const { orderId, txHash, phase } = err;
-const card = await purchaseCardOWS({ ...opts, resume: { orderId, txHash, phase } });
+const { orderId, txHash, phase, txExpiresAt } = err;
+const card = await purchaseCardOWS({ ...opts, resume: { orderId, txHash, phase, txExpiresAt } });
 ```
 
-With `phase: 'paid'` this only waits for the card. With `phase: 'unpaid'` it checks `txHash` on the ledger first and pays again only if that transaction did not go through. The underlying error is in `err.cause`. From the CLI, run `cards402 purchase --resume <order-id>`.
+- `phase: 'paid'` only waits for the card.
+- `phase: 'unpaid'` without `txHash` means nothing was sent, so it pays. If the order needs approval, resume once the owner has approved it.
+- `phase: 'unpaid'` with `txHash` pays only if the ledger shows that transaction failed, or expired without being applied. Until then it waits. Leave out `txExpiresAt` and it cannot tell yet, so it waits and the next error carries one.
 
-A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. `waitForCard` called directly throws the underlying error, such as `WaitTimeoutError`.
+`err.mayBePaid` is false when no payment was taken. The original error is in `err.cause`: failures after paying that used to surface as `WaitTimeoutError` or `AuthError` are now a `ResumableError` with that error as the cause. `waitForCard` called directly still throws them as before.
 
-`mppCharge` throws `MppRedeemError` instead, with the `url`, `challengeId`, `txHash` and, if known, `receiptUrl` needed to redeem the payment.
+To survive a crash, pass `onProgress` and save what it receives: it is called when the order exists and again with the hash just before each payment is sent. The CLI and the MCP server do this in `~/.cards402/order-<id>.json`, so `cards402 purchase --resume <order-id>` works for both. It pays with the asset the order was saved with; add `--asset` if it asks for one.
+
+A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. If it has a `txHash`, the order expired although a payment was or may have been taken: do not pay again, contact support@cards402.com with the order id and the hash.
+
+`mppCharge` throws `MppRedeemError` when a payment was or may have been sent but the card was not collected. Redeem it with a GET to `err.url` before `err.expiresAt`, or poll `err.receiptUrl` if set:
+
+```http
+Authorization: Payment scheme="stellar", challenge="<err.challengeId>", tx_hash="<err.txHash>"
+```
 
 ## Keeping card details safe
 

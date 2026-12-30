@@ -164,7 +164,7 @@ The internal status has more granularity for debugging.
 
 - Poll every 3–5 seconds until `phase` is terminal (`ready`, `failed`, `refunded`, `rejected`, `expired`).
 - `awaiting_approval` can last up to 2 hours — check `expires_at` on the response and back off polling (e.g. every 30s).
-- Set a client-side timeout (5–10 minutes for the payment phase) and handle `WaitTimeoutError` from the SDK.
+- Set a client-side timeout (5–10 minutes for the payment phase) and handle `WaitTimeoutError` from `waitForCard()`, or `ResumableError` from `purchaseCardOWS()`.
 - Use `client.waitForCard(orderId)` from the SDK — it handles terminal phases and timeouts for you.
 
 ## Webhook events
@@ -246,7 +246,11 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 
 ### After you have paid
 
-If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase }`, or run `cards402 purchase --resume <order-id>`. Only `OrderFailedError` (failed, refunded, rejected, expired) is final. In MCP, call `check_order` with the order id from the error text.
+If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt }`, or run `cards402 purchase --resume <order-id>`. That pays only if nothing was sent, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
+
+`OrderFailedError` (failed, refunded, rejected, expired) is final. If it has a `txHash`, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com.
+
+In MCP, follow the error text: `check_order` when the order may be paid, the printed resume command when it is not.
 
 ## Idempotency
 
