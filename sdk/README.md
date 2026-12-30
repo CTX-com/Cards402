@@ -105,7 +105,7 @@ Add to your client's `mcpServers` config:
 }
 ```
 
-The MCP server exposes four tools: `setup_wallet`, `check_budget`, `check_order`, and `purchase_vcc`.
+The MCP server exposes four tools: `setup_wallet`, `check_budget`, `check_order`, and `purchase_vcc`. `purchase_vcc` does not buy while an earlier order may be paid and is unfinished, unless you pass `buy_another: true`.
 
 ## Error handling
 
@@ -138,19 +138,28 @@ try {
 When the order exists but the purchase could not finish, `purchaseCardOWS` throws a `ResumableError`: rate limits, 5xx, a rejected key, network errors, timeouts, an order that needs the owner's approval. `purchaseCard` does the same, except that an error from before anything was sent is thrown as it is. **Do not buy again.** Save the fields and pass them back:
 
 ```typescript
-const { orderId, txHash, phase, txExpiresAt } = err;
-const card = await purchaseCardOWS({ ...opts, resume: { orderId, txHash, phase, txExpiresAt } });
+const { orderId, txHash, phase, txExpiresAt, mayBePaid } = err;
+const card = await purchaseCardOWS({
+  ...opts,
+  resume: { orderId, txHash, phase, txExpiresAt, mayBePaid },
+});
 ```
 
 - `phase: 'paid'` only waits for the card.
-- `phase: 'unpaid'` without `txHash` means nothing was sent, so it pays. If the order needs approval, resume once the owner has approved it.
-- `phase: 'unpaid'` with `txHash` pays only if the ledger shows that transaction failed, or expired without being applied. Until then it waits. Leave out `txExpiresAt` and it cannot tell yet, so it waits and the next error carries one.
+- `mayBePaid: false` pays: it is only false when it is known that no payment was taken. If the order needs approval, resume once the owner has approved it.
+- `phase: 'unpaid'` with `txHash` also pays if the ledger shows that transaction failed, or expired without being applied. Until then it waits.
+- `phase: 'unpaid'` with neither only waits, since an earlier payment may have been sent.
+- If you keep only `orderId`, `txHash` and `phase`, a transaction that was dropped cannot be told from one that may still land, so resuming waits until the order expires instead of paying again.
 
-`err.mayBePaid` is false when no payment was taken. The original error is in `err.cause`: failures after paying that used to surface as `WaitTimeoutError` or `AuthError` are now a `ResumableError` with that error as the cause. `waitForCard` called directly still throws them as before.
+If the order's status cannot be read and you passed neither a `txHash` nor `phase: 'paid'`, the original error is thrown and nothing has changed: retry with the same `resume`.
 
-To survive a crash, pass `onProgress` and save what it receives: it is called when the order exists and again with the hash just before each payment is sent. The CLI and the MCP server do this in `~/.cards402/order-<id>.json`, so `cards402 purchase --resume <order-id>` works for both. It pays with the asset the order was saved with; add `--asset` if it asks for one.
+The original error is in `err.cause`: failures after paying that used to surface as `WaitTimeoutError` or `AuthError` are now a `ResumableError` with that error as the cause. `waitForCard` called directly still throws them as before.
 
-A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. If it has a `txHash`, the order expired although a payment was or may have been taken: do not pay again, contact support@cards402.com with the order id and the hash.
+To survive a crash, pass `onProgress` and save what it receives: it is called when the order exists and again with the hash just before each payment is sent. It is awaited, and a rejected save stops the payment. The CLI and the MCP server do this in `~/.cards402/order-<id>.json`, so `cards402 purchase --resume <order-id>` works for both, with the credentials of the wallet the order was created with. It pays with the asset the order was saved with; add `--asset` if it asks for one.
+
+A final outcome (failed, refunded, rejected, expired) is an `OrderFailedError`. If its `mayBePaid` is true, the order expired although a payment was or may have been taken: do not pay again, contact support@cards402.com with the order id and the `txHash`, if there is one.
+
+`checkSorobanTxLanded(hash)` returns `'pending'` for a transaction that is not on the ledger, since it may still land. Pass `expiresAt` (unix seconds) to get `'dropped'` once it no longer can.
 
 `mppCharge` throws `MppRedeemError` when a payment was or may have been sent but the card was not collected. Redeem it with a GET to `err.url` before `err.expiresAt`, or poll `err.receiptUrl` if set:
 

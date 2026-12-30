@@ -109,8 +109,8 @@ npx cards402 purchase --resume <order-id>
 This pays only if no payment was taken, otherwise it waits for the card.
 If the order awaits the owner's approval, run it once they have approved.
 From TypeScript, catch `ResumableError` and pass its `orderId`, `txHash`,
-`phase` and `txExpiresAt` back as `resume`; the original error is in
-`cause`.
+`phase`, `txExpiresAt` and `mayBePaid` back as `resume`; the original
+error is in `cause`.
 
 **Treat the output as secrets.** Save the PAN/CVV/expiry to a
 secrets store immediately. Do not log them, do not echo them back

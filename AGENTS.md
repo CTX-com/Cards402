@@ -148,7 +148,7 @@ X-Api-Key: cards402_...
 | `failed`            | Fulfillment failed — check `error`; refund queued if possible.                                                                                 |
 | `refunded`          | USDC refunded — check `refund.stellar_txid`.                                                                                                   |
 | `rejected`          | Owner rejected the approval request; `error` contains the decision note.                                                                       |
-| `expired`           | Payment window expired (2 hours); no funds taken.                                                                                              |
+| `expired`           | No payment was credited within 2 hours of the order becoming payable. If you sent one, contact support@cards402.com; do not buy again.         |
 
 ## Order lifecycle
 
@@ -246,11 +246,11 @@ All errors return `{ "error": "error_code", "message": "..." }`.
 
 ### After you have paid
 
-If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt }`, or run `cards402 purchase --resume <order-id>`. That pays only if nothing was sent, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
+If `purchaseCardOWS()` or `purchaseCard()` throws a `ResumableError`, the order exists and may already be paid. **Do not buy again.** Pass its fields back to pick the order up: `resume: { orderId, txHash, phase, txExpiresAt, mayBePaid }`, or run `cards402 purchase --resume <order-id>`. That pays only if `mayBePaid` is false, or the ledger proves the earlier payment was not taken; otherwise it waits. An order awaiting approval also throws it: resume once the owner has approved. The original error (such as `WaitTimeoutError` or `AuthError`) is in `cause`.
 
 `OrderFailedError` (failed, refunded, rejected, expired) is final. If it has a `txHash`, a payment was or may have been taken for an expired order: do not pay again, contact support@cards402.com.
 
-In MCP, follow the error text: `check_order` when the order may be paid, the printed resume command when it is not.
+In MCP, follow the error text: `check_order` when the order may be paid, the printed resume command when it is not. `purchase_vcc` does not buy while an earlier order may be paid and is unfinished; pass `buy_another: true` to buy anyway.
 
 ## Idempotency
 

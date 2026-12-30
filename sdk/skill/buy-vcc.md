@@ -46,9 +46,9 @@ When invoked:
    });
    ```
 
-   If this throws a `ResumableError`, the order exists and may already be paid. Do not buy again. Call `purchaseCardOWS` again with `resume: { orderId: err.orderId, txHash: err.txHash, phase: err.phase, txExpiresAt: err.txExpiresAt }`; it pays only if no payment was taken. If the message says the order awaits approval, resume after the owner approves it. The original error is in `err.cause`.
+   If this throws a `ResumableError`, the order exists and may already be paid. Do not buy again. Call `purchaseCardOWS` again with `resume: { orderId: err.orderId, txHash: err.txHash, phase: err.phase, txExpiresAt: err.txExpiresAt, mayBePaid: err.mayBePaid }`; it pays only if no payment was taken. If the message says the order awaits approval, resume after the owner approves it. The original error is in `err.cause`.
 
-   If it throws an `OrderFailedError` with a `txHash`, a payment may have been taken for an expired order. Do not buy again; tell the user to contact support@cards402.com with the order id and the hash.
+   If it throws an `OrderFailedError` with `mayBePaid` true, a payment may have been taken for an expired order. Do not buy again; tell the user to contact support@cards402.com with the order id and the `txHash`, if there is one.
 
 5. Display the card details:
 
