@@ -11,7 +11,7 @@
 // fee-retry logic, and on-chain confirmation all come for free.
 
 import type { PaymentInstructions, CardDetails } from './client';
-import { MppRedeemError } from './errors';
+import { MppRedeemError, mppAuthorization } from './errors';
 import { payViaContractOWS, type PayViaContractOwsDeps } from './ows';
 
 export interface MppChargeOpts {
@@ -163,6 +163,7 @@ export async function mppCharge(opts: MppChargeOpts): Promise<MppChargeResult> {
       txHash,
       receiptUrl,
       err,
+      challenge.expires_at,
     );
 
   const txHash = await payFn(
@@ -176,16 +177,18 @@ export async function mppCharge(opts: MppChargeOpts): Promise<MppChargeResult> {
       sorobanRpcUrl: opts.sorobanRpcUrl,
     },
     opts._deps?.payViaContractOwsDeps ?? {},
-  ).catch((err: Error & { txHash?: string }) => {
+  ).catch((err: Error & { txHash?: string; dropped?: boolean }) => {
+    if (err.dropped) {
+      throw new Error(`mppCharge: no payment was taken: ${err.message}`, { cause: err });
+    }
     throw err.txHash ? redeemError(err, err.txHash) : err;
   });
 
   // ── Step 4: retry the resource with Authorization: Payment. ─────────
   try {
-    const authHeader = `Payment scheme="stellar", challenge="${challenge.challenge_id}", tx_hash="${txHash}"`;
     const retryRes = await fetchImpl(url, {
       method: 'GET',
-      headers: { Authorization: authHeader },
+      headers: { Authorization: mppAuthorization(challenge.challenge_id, txHash) },
     });
 
     if (retryRes.status === 200) {

@@ -106,20 +106,30 @@ export class AuthError extends Cards402Error {
   }
 }
 
-/** Order failed during fulfillment. A refund may be in progress. */
+/** The client's reason for an order whose payment window closed. */
+export const EXPIRED_REASON = 'Payment window expired — no funds were taken';
+
+/**
+ * Order failed during fulfillment. A refund may be in progress. `txHash` is set when the order
+ * expired although a payment was or may have been taken.
+ */
 export class OrderFailedError extends Cards402Error {
   constructor(
     public readonly orderId: string,
     reason: string,
     public readonly refund?: { stellar_txid: string },
+    public readonly txHash?: string,
   ) {
     const refundNote = refund
       ? ` Your payment is being refunded (txid: ${refund.stellar_txid}).`
-      : ' A refund will be processed if payment was received.';
+      : txHash
+        ? ` A payment was or may have been taken (tx: ${txHash}). Do not pay again; contact support@cards402.com with the order id and this hash.`
+        : ' A refund will be processed if payment was received.';
     super(`Order ${orderId} failed: ${reason}.${refundNote}`, 'order_failed', 200, {
       orderId,
       reason,
       refund,
+      txHash,
     });
     this.name = 'OrderFailedError';
     Object.setPrototypeOf(this, new.target.prototype);
@@ -129,45 +139,58 @@ export class OrderFailedError extends Cards402Error {
 /**
  * Thrown by purchaseCardOWS and purchaseCard when the order exists but the
  * flow couldn't finish and the outcome isn't final. Pass `{ orderId, txHash,
- * phase }` back as `resume` (or run `cards402 purchase --resume <order-id>`)
- * instead of buying again. `cause` is the underlying error.
- *
- * `txHash` is present whenever a payment was submitted or might have been.
+ * phase, txExpiresAt }` back as `resume` (or run `cards402 purchase --resume
+ * <order-id>`) instead of buying again. `cause` is the underlying error.
  *
  * `phase: 'paid'` means the payment was confirmed, or a resume was given no
- * phase; resuming only waits. `phase: 'unpaid'` means it was not confirmed;
- * resuming checks `txHash` on the ledger before paying again.
+ * phase; resuming only waits. `phase: 'unpaid'` means it was not confirmed:
+ * without `txHash` nothing was sent and resuming pays; with it, resuming pays
+ * only once the ledger shows that tx took no payment and no longer can.
  */
 export class ResumableError extends Cards402Error {
+  /** False when it is certain that no payment was taken. */
+  public readonly mayBePaid: boolean;
+  /** Unix seconds after which `txHash` can no longer land. */
+  public readonly txExpiresAt?: number;
+
   constructor(
     public readonly orderId: string,
     reason: string,
     public readonly phase: 'unpaid' | 'paid',
     public readonly txHash?: string,
     public readonly cause?: unknown,
+    { txExpiresAt, notTaken = false }: { txExpiresAt?: number; notTaken?: boolean } = {},
   ) {
+    const mayBePaid = !notTaken && (phase === 'paid' || !!txHash);
     const hashNote = txHash ? ` (tx: ${txHash})` : '';
-    const paidNote =
-      phase === 'paid' || txHash
-        ? 'A payment was or may have been sent, so do not pay again or buy another card. '
-        : '';
     super(
       `Purchase could not finish for order ${orderId}: ${reason}${hashNote}. ` +
-        paidNote +
-        `Resume with: cards402 purchase --resume ${orderId}`,
+        (mayBePaid
+          ? 'A payment was or may have been sent, so do not pay again or buy another card. '
+          : 'No payment was taken. ') +
+        `Resume with: cards402 purchase --resume ${orderId}\n` +
+        '(from code, pass the orderId, txHash, phase and txExpiresAt of this error as `resume`)',
       'resumable',
       0,
-      { orderId, reason, phase, txHash },
+      { orderId, reason, phase, txHash, txExpiresAt },
     );
+    this.mayBePaid = mayBePaid;
+    this.txExpiresAt = txExpiresAt;
     this.name = 'ResumableError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
+/** The Authorization header value that redeems a paid MPP challenge. */
+export function mppAuthorization(challengeId: string, txHash: string): string {
+  return `Payment scheme="stellar", challenge="${challengeId}", tx_hash="${txHash}"`;
+}
+
 /**
  * Thrown by mppCharge when the challenge was paid, or might have been, but the
- * card was not collected. There is no order id to resume: redeem `challengeId`
- * and `txHash` at `url`, or poll `receiptUrl` when it is known.
+ * card was not collected. There is no order id to resume: GET `url` with the
+ * Authorization header from the message before `expiresAt`, or poll
+ * `receiptUrl` when it is known.
  */
 export class MppRedeemError extends Cards402Error {
   constructor(
@@ -177,14 +200,16 @@ export class MppRedeemError extends Cards402Error {
     public readonly txHash: string,
     public readonly receiptUrl?: string,
     public readonly cause?: unknown,
+    public readonly expiresAt?: string,
   ) {
     super(
       `${reason}. A payment was or may have been sent, so do not pay again. ` +
-        `Redeem challenge ${challengeId} at ${url} with tx ${txHash}` +
+        `Redeem it with GET ${url} and the header Authorization: ${mppAuthorization(challengeId, txHash)}` +
+        (expiresAt ? ` before ${expiresAt}` : '') +
         (receiptUrl ? `, or poll the receipt at ${receiptUrl}` : ''),
       'mpp_not_redeemed',
       0,
-      { url, challengeId, txHash, receiptUrl },
+      { url, challengeId, txHash, receiptUrl, expiresAt },
     );
     this.name = 'MppRedeemError';
     Object.setPrototypeOf(this, new.target.prototype);
