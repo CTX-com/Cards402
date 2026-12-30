@@ -132,6 +132,9 @@ function orderFile(orderId: string): string {
  *
  * - `asset`:      what the order is paid with; null if unknown.
  * - `walletName`: the wallet it is paid from.
+ * - `vaultPath`:  the vault of that wallet, if one was set.
+ * - `apiUrl`:     the API that the order was made on.
+ * - `keyFingerprint`: which API key made it. Not in the records of older versions.
  * - `expired`:    the order expired although a payment may have been taken. Kept
  *                 as evidence; resuming can only fail.
  * - `savedAt`:    ISO-8601 of the save.
@@ -144,8 +147,15 @@ export interface LastOrderState {
   mayBePaid?: boolean;
   asset?: 'usdc' | 'xlm' | null;
   walletName?: string;
+  vaultPath?: string;
+  apiUrl?: string;
+  keyFingerprint?: string;
   expired?: boolean;
   savedAt?: string;
+}
+
+function keyFingerprint(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
 }
 
 function saveOrder(state: LastOrderState): void {
@@ -222,6 +232,10 @@ function readOrder(locate: () => string): LastOrderState | null {
         phase: parsed.phase === 'paid' || parsed.phase === 'unpaid' ? parsed.phase : undefined,
         mayBePaid: typeof parsed.mayBePaid === 'boolean' ? parsed.mayBePaid : undefined,
         walletName: typeof parsed.walletName === 'string' ? parsed.walletName : undefined,
+        vaultPath: typeof parsed.vaultPath === 'string' ? parsed.vaultPath : undefined,
+        apiUrl: typeof parsed.apiUrl === 'string' ? parsed.apiUrl : undefined,
+        keyFingerprint:
+          typeof parsed.keyFingerprint === 'string' ? parsed.keyFingerprint : undefined,
         expired: parsed.expired === true || undefined,
         asset: asset === 'usdc' || asset === 'xlm' || asset === null ? asset : undefined,
         savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : undefined,
@@ -335,8 +349,13 @@ export async function purchaseAndSave(
   let knownHash = typeof opts.resume === 'object' ? opts.resume.txHash : undefined;
   const save = (from: PurchaseProgress | ResumableError) => {
     const { orderId, phase, txHash, txExpiresAt, mayBePaid } = from;
-    const { walletName } = opts;
-    saveOrder({ orderId, phase, txHash, txExpiresAt, mayBePaid, asset, walletName });
+    const { walletName, vaultPath } = opts;
+    // A resume may be using another key than the one that made the order.
+    const { apiUrl, keyFingerprint: key } = opts.resume
+      ? (loadSavedOrder(orderId) ?? {})
+      : { apiUrl: opts.baseUrl, keyFingerprint: keyFingerprint(opts.apiKey) };
+    const payment = { orderId, phase, txHash, txExpiresAt, mayBePaid, asset };
+    saveOrder({ ...payment, walletName, vaultPath, apiUrl, keyFingerprint: key });
     knownHash = txHash;
   };
   const clear = (orderId: string) => {
@@ -496,14 +515,27 @@ export async function purchaseCommand(argv: string[]): Promise<number> {
   const wallet = saved?.walletName;
   const fits = <T extends { wallet_name?: string }>(c: T | null) =>
     c && (!wallet || c.wallet_name === wallet) ? c : null;
-  // The environment wins when both name the saved wallet, as in resolveCredentials.
-  const config =
-    (wallet && wallet === process.env.OWS_WALLET_NAME
-      ? configFromEnv(fits(loadCards402Config()))
-      : null) ??
-    fits(loadCards402Config()) ??
-    fits(configFromEnv()) ??
-    (args.walletName ? (loadCards402Config() ?? configFromEnv()) : null);
+  const madeOrder = <T extends { api_key: string }>(c: T | null) =>
+    c && keyFingerprint(c.api_key) === saved?.keyFingerprint ? c : null;
+  const fromFile = madeOrder(loadCards402Config());
+  const serverKey = process.env.CARDS402_API_KEY;
+  const fromServer =
+    serverKey && madeOrder({ api_key: serverKey }) ? configFromEnv(fits(fromFile)) : null;
+  // If both have the order's key, the one that names its wallet also has the right passphrase.
+  const origin = fits(fromServer) ?? fits(fromFile) ?? fromServer ?? fromFile;
+  const config = origin
+    ? {
+        ...origin,
+        api_url: saved?.apiUrl ?? origin.api_url,
+        wallet_name: wallet ?? origin.wallet_name,
+      }
+    : // The environment wins when both name the saved wallet, as in resolveCredentials.
+      ((wallet && wallet === process.env.OWS_WALLET_NAME
+        ? configFromEnv(fits(loadCards402Config()))
+        : null) ??
+      fits(loadCards402Config()) ??
+      fits(configFromEnv()) ??
+      (args.walletName ? (loadCards402Config() ?? configFromEnv()) : null));
   if (!config && wallet) {
     process.stderr.write(
       `error: order ${args.resume} was created with the wallet "${wallet}", but neither ~/.cards402/config.json\n` +
@@ -542,7 +574,7 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
   // F12: vault_path and passphrase_env both come from config first, then
   // CLI overrides. The passphrase value is read from process.env at call
   // time; only the env var NAME is ever stored in config.
-  const vaultPath = args.vaultPath ?? config.vault_path;
+  const vaultPath = args.vaultPath ?? (saved?.keyFingerprint ? saved.vaultPath : config.vault_path);
   const passphraseEnv = args.passphraseEnv ?? config.passphrase_env;
   const passphrase = passphraseEnv ? process.env[passphraseEnv] : undefined;
   if (passphraseEnv && !passphrase) {
@@ -639,6 +671,14 @@ Your operator can mint a claim code from https://cards402.com/dashboard.
     const msg = err instanceof Error ? err.message : String(err);
     const typed = err instanceof OrderFailedError || err instanceof ResumableError;
     process.stderr.write(typed ? `\nerror: ${msg}\n` : `error: purchase failed: ${msg}\n`);
+    const { status } = ((err as Error).cause ?? err) as { status?: number };
+    if (saved && !origin && (status === 401 || status === 404)) {
+      process.stderr.write(
+        saved.keyFingerprint
+          ? `Order ${saved.orderId} was made with a different API key. Neither ~/.cards402/config.json nor CARDS402_API_KEY has it.\n`
+          : `Order ${saved.orderId} may have been made with a different API key.\n`,
+      );
+    }
     return 1;
   }
 }

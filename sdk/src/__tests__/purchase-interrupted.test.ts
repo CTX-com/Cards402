@@ -19,7 +19,7 @@ vi.mock('@modelcontextprotocol/sdk/server/index.js', () => ({
 }));
 vi.mock('@ctx.com/stellar-ows-core', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  getWallet: () => ({
+  getWallet: vi.fn(() => ({
     name: 'w',
     accounts: [
       {
@@ -27,7 +27,7 @@ vi.mock('@ctx.com/stellar-ows-core', async (importOriginal) => ({
         address: 'GA3LSASMTRHWUKOUJ4VXQS6NT2S5GUHZO76MW2CZUQUWC7LSXQROAMGU',
       },
     ],
-  }),
+  })),
   signTransaction: () => ({ signature: '00'.repeat(64) }),
 }));
 vi.mock('../soroban', async (importOriginal) => ({
@@ -36,6 +36,7 @@ vi.mock('../soroban', async (importOriginal) => ({
   submitSorobanTx: vi.fn(),
 }));
 
+import { getWallet } from '@ctx.com/stellar-ows-core';
 import { Horizon, Keypair } from '@stellar/stellar-sdk';
 import { purchaseCardOWS, type PurchaseCardOwsOpts } from '../ows';
 import { purchaseCard } from '../stellar';
@@ -132,6 +133,18 @@ const flows = [
   ],
 ] as const;
 
+/** The server and key of each API request so far. */
+const apiRequests = () => [
+  ...new Set(
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) => !String(url).includes('horizon'))
+      .map(([url, init]) => {
+        const key = (init?.headers as Record<string, string>)['X-Api-Key'];
+        return `${new URL(String(url)).host} ${key}`;
+      }),
+  ),
+];
 const failure = (p: Promise<unknown>) =>
   p.then(
     () => expect.fail('expected a failure'),
@@ -991,6 +1004,91 @@ describe('CLI saved state', () => {
       expect(new Set(keys())).toEqual(new Set([key]));
     });
 
+    const configure = (config: object) =>
+      saveCards402Config({
+        api_key: 'test-key',
+        api_url: API,
+        wallet_name: 'w',
+        created_at: new Date().toISOString(),
+        ...config,
+      });
+    /** Interrupt a purchase before its payment is sent, and leave the order ready to be paid. */
+    const interrupt = async (...flags: string[]) => {
+      vi.mocked(buildContractPaymentTx).mockRejectedValueOnce(new Error('no funds'));
+      stubApi();
+      expect(await purchaseCommand([...buy, ...flags])).toBe(1);
+      stubApi({ order: awaitingPayment, stream: ready });
+      vi.mocked(getWallet).mockClear();
+    };
+
+    it('resumes with the key that made the order, whatever else names its wallet', async () => {
+      vi.stubEnv('OWS_WALLET_NAME', 'w');
+      await interrupt();
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(apiRequests()).toEqual(['api.test test-key']);
+    });
+
+    it('resumes with the wallet and vault that the order was bought with', async () => {
+      configure({ vault_path: '/config-vault' });
+      await interrupt('--wallet-name', 'other', '--vault-path', '/other-vault');
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(apiRequests()).toEqual(['api.test test-key']);
+      expect(new Set(vi.mocked(getWallet).mock.calls.map((c) => c.join()))).toEqual(
+        new Set(['other,/other-vault']),
+      );
+
+      await interrupt('--wallet-name', 'other');
+      const flags = ['--wallet-name', 'third', '--vault-path', '/third-vault'];
+      expect(await purchaseCommand(['--resume', ORDER_ID, ...flags])).toBe(0);
+      expect(vi.mocked(getWallet).mock.calls[0]!.join()).toBe('third,/third-vault');
+    });
+
+    it('resumes on the server that has the order', async () => {
+      await interrupt();
+      configure({ api_url: 'https://moved.test/v1' });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+      expect(apiRequests()).toEqual(['api.test test-key']);
+    });
+
+    it.each([401, 404])('with a rotated key, a %s says which key is missing', async (status) => {
+      await interrupt();
+      const before = saved();
+      configure({ api_key: 'new-key', api_url: 'https://new.test/v1' });
+      stubApi({ order: json(status, { error: status === 401 ? 'invalid_api_key' : 'gone' }) });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(errors()).toContain('was made with a different API key');
+      expect(apiRequests()).toEqual(['new.test new-key']);
+      expect(saved()).toEqual(before);
+    });
+
+    it('keeps the origin of an order when another key fails after its payment', async () => {
+      stubApi({ order: json(429, {}) });
+      expect(await purchaseCommand(buy)).toBe(1);
+      const { keyFingerprint, apiUrl } = saved()!;
+      expect(keyFingerprint).toMatch(/^[0-9a-f]{16}$/);
+      configure({ api_key: 'new-key', api_url: 'https://new.test/v1' });
+      stubApi({ order: json(401, { error: 'invalid_api_key' }) });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(errors()).toContain('was made with a different API key');
+      expect(saved()).toMatchObject({ keyFingerprint, apiUrl, txHash: 'tx-new' });
+    });
+
+    it('an older record may belong to a different key', async () => {
+      fromWallet('w');
+      stubApi({ order: json(401, { error: 'invalid_api_key' }) });
+      expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(1);
+      expect(errors()).toContain('may have been made with a different API key');
+    });
+
+    it('saves neither the key nor the passphrase', async () => {
+      vi.stubEnv('W_PASS', 'fake-passphrase');
+      configure({ passphrase_env: 'W_PASS' });
+      await interrupt();
+      const file = fs.readFileSync(path.join(tmpDir, `order-${ORDER_ID}.json`), 'utf8');
+      expect(file).toContain('keyFingerprint');
+      expect(file).not.toMatch(/test-key|fake-passphrase/);
+    });
+
     it('prefers the environment when both have the wallet, and the file for what it lacks', async () => {
       const file = {
         api_key: 'test-key',
@@ -1137,6 +1235,22 @@ describe('the MCP purchase tool', () => {
     stubApi({ order: awaitingPayment, stream: ready });
     expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
     expect(submitSorobanTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('an order bought here resumes with the key and on the server that made it', async () => {
+    saveCards402Config({
+      api_key: 'file-key',
+      api_url: 'https://file.test/v1',
+      wallet_name: 'w',
+      created_at: new Date().toISOString(),
+    });
+    vi.mocked(buildContractPaymentTx).mockRejectedValueOnce(new Error('no funds'));
+    stubApi();
+    await buy();
+    stubApi({ order: awaitingPayment, stream: ready });
+    vi.stubEnv('CARDS402_BASE_URL', '');
+    expect(await purchaseCommand(['--resume', ORDER_ID])).toBe(0);
+    expect(apiRequests()).toEqual(['api.test test-key']);
   });
 
   it('says when the order awaits approval', async () => {
